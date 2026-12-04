@@ -5,6 +5,6 @@
   "title": "HIMARS: удар с БПЛА",
   "description": "Выбери цель с дроновой камеры и наведи ракету HIMARS на квартал",
   "author": "seaz96",
-  "modVersion": "1.2.0",
+  "modVersion": "1.3.0",
   "entry": "mod.js"
 }

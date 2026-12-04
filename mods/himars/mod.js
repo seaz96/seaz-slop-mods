@@ -9,6 +9,268 @@ export function activate(api) {
   let world = null;
   let state = null;
   let xrSession = null;
+  const aftermaths = [];
+
+  function clearAftermaths() {
+    for (const effect of aftermaths) effect.dispose();
+    aftermaths.length = 0;
+  }
+
+  function createAftermath(specs, cx, cz) {
+    const group = new T.Group();
+    group.name = "himars-ruins";
+    world.group.add(group);
+    const resources = [];
+    const own = (resource) => {
+      resources.push(resource);
+      return resource;
+    };
+    const fragments = [];
+    // Sample actual building walls and floors, retaining their pre-impact positions.
+    for (const spec of specs) {
+      const ring = spec.outer || [];
+      const height = Math.max(3, spec.top - spec.base);
+      for (let edge = 0; edge < ring.length && fragments.length < 800; edge++) {
+        const a = ring[edge],
+          b = ring[(edge + 1) % ring.length];
+        const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const columns = Math.max(1, Math.ceil(length / 5));
+        const rows = Math.min(6, Math.ceil(height / 5));
+        for (let row = 0; row < rows; row++)
+          for (let col = 0; col < columns && fragments.length < 800; col++) {
+            const x = T.MathUtils.lerp(a[0], b[0], (col + 0.5) / columns);
+            const z = T.MathUtils.lerp(a[1], b[1], (col + 0.5) / columns);
+            const angle =
+              Math.atan2(z - cz, x - cx) + (Math.random() - 0.5) * 0.8;
+            const speed = 12 + Math.random() * 32;
+            const size = new T.Vector3(
+              (length / columns) * 0.94,
+              (height / rows) * 0.85,
+              0.6 + Math.random() * 0.8,
+            );
+            // Every third fragment represents a heavy floor slab rather than a facade.
+            if (fragments.length % 3 === 0)
+              size.set(Math.max(2, size.x), 0.5, 3 + Math.random() * 5);
+            fragments.push({
+              x,
+              z,
+              y: spec.base + ((row + 0.5) * height) / rows,
+              vx: Math.cos(angle) * speed,
+              vz: Math.sin(angle) * speed,
+              vy: 8 + Math.random() * 22,
+              size,
+              angle: Math.atan2(b[1] - a[1], b[0] - a[0]),
+              spin: (Math.random() - 0.5) * 4,
+              delay: Math.hypot(x - cx, z - cz) / 240,
+              color: spec.color ?? 0x77716b,
+            });
+          }
+      }
+    }
+    const geometry = own(new T.BoxGeometry(1, 1, 1));
+    const corners = geometry.attributes.position;
+    for (let i = 0; i < corners.count; i++) {
+      const x = corners.getX(i),
+        y = corners.getY(i),
+        z = corners.getZ(i);
+      const chip = Math.sin(x * 17 + y * 31 + z * 13) * 0.14;
+      corners.setXYZ(i, x + chip, y + chip * 0.7, z - chip * 0.5);
+    }
+    geometry.computeVertexNormals();
+    const material = own(new T.MeshLambertMaterial({ color: 0xb1a79a }));
+    const rubble = new T.InstancedMesh(geometry, material, fragments.length);
+    own(rubble);
+    rubble.frustumCulled = false;
+    rubble.name = "himars-building-fragments";
+    group.add(rubble);
+    const dummy = new T.Object3D();
+    fragments.forEach((f, i) =>
+      rubble.setColorAt(
+        i,
+        new T.Color(f.color).lerp(new T.Color(0x302a25), 0.42),
+      ),
+    );
+    // Terrain-conforming scorch with a torn perimeter and raised, irregular ejecta ridge.
+    const positions = [],
+      colors = [],
+      indices = [];
+    const segments = 96,
+      rings = 12;
+    for (let r = 0; r <= rings; r++)
+      for (let j = 0; j <= segments; j++) {
+        const a = (j / segments) * Math.PI * 2;
+        const noise =
+          1 +
+          0.1 * Math.sin(a * 7) +
+          0.07 * Math.sin(a * 13 + 1.4) +
+          0.04 * Math.sin(a * 23);
+        const radius = (r / rings) * 135 * noise;
+        const x = cx + Math.cos(a) * radius,
+          z = cz + Math.sin(a) * radius;
+        const ridge =
+          Math.exp(-Math.pow((radius - 38) / 12, 2)) *
+          (1.5 + Math.sin(a * 17) * 0.9);
+        positions.push(x, ground(x, z) + 0.14 + ridge, z);
+        const c = new T.Color().setHSL(
+          0.07,
+          0.12,
+          0.045 + (0.12 * r) / rings + Math.random() * 0.035,
+        );
+        colors.push(c.r, c.g, c.b);
+        if (r < rings && j < segments) {
+          const i = r * (segments + 1) + j;
+          indices.push(
+            i,
+            i + segments + 1,
+            i + 1,
+            i + 1,
+            i + segments + 1,
+            i + segments + 2,
+          );
+        }
+      }
+    const scorchGeometry = own(new T.BufferGeometry());
+    scorchGeometry.setAttribute(
+      "position",
+      new T.Float32BufferAttribute(positions, 3),
+    );
+    scorchGeometry.setAttribute(
+      "color",
+      new T.Float32BufferAttribute(colors, 3),
+    );
+    scorchGeometry.setIndex(indices);
+    scorchGeometry.computeVertexNormals();
+    group.add(
+      new T.Mesh(
+        scorchGeometry,
+        own(
+          new T.MeshLambertMaterial({ vertexColors: true, side: T.DoubleSide }),
+        ),
+      ),
+    );
+    const cloudGeometry = own(new T.IcosahedronGeometry(1, 2));
+    const vertices = cloudGeometry.attributes.position;
+    for (let i = 0; i < vertices.count; i++) {
+      const scale = 0.8 + Math.random() * 0.4;
+      vertices.setXYZ(
+        i,
+        vertices.getX(i) * scale,
+        vertices.getY(i) * scale,
+        vertices.getZ(i) * scale,
+      );
+    }
+    cloudGeometry.computeVertexNormals();
+    const smokeMaterial = own(
+      new T.MeshLambertMaterial({
+        color: 0x242322,
+        transparent: true,
+        opacity: 0.88,
+        depthWrite: false,
+      }),
+    );
+    const fireMaterial = own(
+      new T.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        uniforms: { time: { value: 0 }, heat: { value: 1 } },
+        vertexShader: `varying vec3 p; uniform float time;
+        void main(){p=position;vec3 v=position;
+          v.xz*=1.0+.12*sin(position.y*9.0+time*11.0);
+          gl_Position=projectionMatrix*modelViewMatrix*vec4(v,1.0);}`,
+        fragmentShader: `varying vec3 p; uniform float time; uniform float heat;
+        void main(){float n=sin(p.x*12.0+time*8.0)*sin(p.z*11.0-time*5.0)*sin(p.y*8.0-time*13.0);
+          float h=clamp((p.y+1.0)*.5+n*.18,0.0,1.0);
+          vec3 color=mix(vec3(1.0,.88,.25),vec3(1.0,.12,.005),h);
+          float alpha=(1.0-smoothstep(.35,1.05,h))*(.75+n*.2)*heat;
+          gl_FragColor=vec4(color,alpha);}`,
+      }),
+    );
+    const smoke = [],
+      flames = [];
+    for (let i = 0; i < 48; i++) {
+      const puff = new T.Mesh(cloudGeometry, smokeMaterial);
+      group.add(puff);
+      smoke.push({
+        mesh: puff,
+        phase: i / 48,
+        angle: Math.random() * Math.PI * 2,
+        radius: Math.random() * 55,
+      });
+    }
+    for (let i = 0; i < 24; i++) {
+      const flame = new T.Mesh(cloudGeometry, fireMaterial);
+      group.add(flame);
+      flames.push({
+        mesh: flame,
+        phase: Math.random(),
+        x: cx + (Math.random() - 0.5) * 85,
+        z: cz + (Math.random() - 0.5) * 85,
+      });
+    }
+    let time = 0;
+    const update = (dt) => {
+      time += dt;
+      fragments.forEach((f, i) => {
+        const t = Math.max(0, time - f.delay);
+        const flight =
+          (f.vy +
+            Math.sqrt(
+              f.vy * f.vy + 19.6 * Math.max(0, f.y - ground(f.x, f.z)),
+            )) /
+          9.8;
+        const u = Math.min(t, flight);
+        const x = f.x + f.vx * u,
+          z = f.z + f.vz * u;
+        dummy.position.set(
+          x,
+          Math.max(ground(x, z) + f.size.y * 0.5, f.y + f.vy * u - 4.9 * u * u),
+          z,
+        );
+        dummy.rotation.set(
+          f.spin * u,
+          f.angle + f.spin * u * 0.4,
+          f.spin * u * 0.6,
+        );
+        dummy.scale.copy(f.size);
+        dummy.updateMatrix();
+        rubble.setMatrixAt(i, dummy.matrix);
+      });
+      rubble.instanceMatrix.needsUpdate = true;
+      smokeMaterial.opacity =
+        0.88 * Math.max(0, 1 - Math.max(0, time - 45) / 30);
+      for (const puff of smoke) {
+        const u = (time * 0.035 + puff.phase) % 1;
+        const x = cx + Math.cos(puff.angle) * puff.radius + u * 70,
+          z = cz + Math.sin(puff.angle) * puff.radius + u * 30;
+        puff.mesh.position.set(x, ground(cx, cz) + 8 + u * 190, z);
+        puff.mesh.scale.setScalar((9 + u * 30) * Math.sin(Math.PI * u) ** 0.35);
+        puff.mesh.rotation.y = time * 0.08 + puff.phase * 6;
+      }
+      fireMaterial.uniforms.time.value = time;
+      fireMaterial.uniforms.heat.value = Math.max(0, 1 - time / 40);
+      for (const flame of flames) {
+        const pulse = 0.7 + 0.3 * Math.sin(time * 8 + flame.phase * 20);
+        flame.mesh.position.set(flame.x, ground(flame.x, flame.z) + 8, flame.z);
+        flame.mesh.scale.set(
+          4 * pulse,
+          (12 + flame.phase * 15) * pulse,
+          4 * pulse,
+        );
+        flame.mesh.visible = time < 40;
+      }
+    };
+    const effect = {
+      group,
+      update,
+      dispose() {
+        group.removeFromParent();
+        for (const resource of resources) resource.dispose();
+      },
+    };
+    update(0);
+    aftermaths.push(effect);
+    if (aftermaths.length > 4) aftermaths.shift().dispose();
+  }
   const keys = new Set();
   const v = new T.Vector3(),
     v2 = new T.Vector3(),
@@ -318,12 +580,12 @@ export function activate(api) {
     const clouds = [];
     const cloudGeometry = new T.SphereGeometry(1, 12, 8);
     geometries.push(cloudGeometry);
-    for (let i = 0; i < 24; i++) {
-      const angle = (i * Math.PI * 2) / 24;
+    for (let i = 0; i < 48; i++) {
+      const angle = (i * Math.PI * 2) / 48;
       const cloud = new T.Mesh(
         cloudGeometry,
         mat({
-          color: i < 12 ? 0xff8425 : 0x665b50,
+          color: i < 24 ? 0xff8425 : 0x36322e,
           transparent: true,
           opacity: 0,
           depthWrite: false,
@@ -333,7 +595,7 @@ export function activate(api) {
         angle,
         radius: 12 + Math.random() * 20,
         lift: 12 + Math.random() * 25,
-        hot: i < 12,
+        hot: i < 24,
       };
       g.add(cloud);
       clouds.push(cloud);
@@ -494,9 +756,13 @@ export function activate(api) {
   api.onWorldLoad((w) => {
     world = w;
   });
-  api.onWorldUnload(() => dispose());
+  api.onWorldUnload(() => {
+    dispose();
+    clearAftermaths();
+  });
   api.onDispose(() => {
     dispose();
+    clearAftermaths();
     window.removeEventListener("keydown", keyDown);
     window.removeEventListener("keyup", keyUp);
   });
@@ -508,6 +774,7 @@ export function activate(api) {
     run: startDrone,
   });
   api.onUpdate((dt) => {
+    for (const effect of aftermaths) effect.update(dt);
     if (!state || !world) return;
     state.t += dt;
     updateXrSession();
@@ -620,6 +887,7 @@ export function activate(api) {
         const removed = world.removeBuildingsInRadius(state.x, state.z, 105, {
           buildMesh: false,
         });
+        createAftermath(removed.specs || [], state.x, state.z);
         removed.mesh?.traverse((o) => o.geometry?.dispose());
         audioBlast();
         api.ui.showBanner(

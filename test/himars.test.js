@@ -41,7 +41,21 @@ test("VR drone launches, restores player view and completes an expanding explosi
     },
     removeTreesInRadius() {},
     removeBuildingsInRadius() {
-      return {};
+      return {
+        specs: [
+          {
+            outer: [
+              [90, 90],
+              [110, 90],
+              [110, 110],
+              [90, 110],
+            ],
+            base: 0,
+            top: 25,
+            color: 0x999999,
+          },
+        ],
+      };
     },
   };
   activate({
@@ -103,6 +117,11 @@ test("VR drone launches, restores player view and completes an expanding explosi
   const positionAfterLaunch = camera.position.clone();
   update(3.3);
   assert.equal(craters, 1);
+  const ruins = group.getObjectByName("himars-ruins");
+  const rubble = ruins.getObjectByName("himars-building-fragments");
+  assert.ok(rubble.count > 30, "building creates wall and floor fragments");
+  const initialFragment = new THREE.Matrix4();
+  rubble.getMatrixAt(0, initialFragment);
   const root = group.getObjectByName("himars-strike");
   const explosion = root.children.find(
     (child) =>
@@ -112,6 +131,13 @@ test("VR drone launches, restores player view and completes an expanding explosi
   const core = explosion.children[0];
   const initialScale = core.scale.x;
   update(0.5);
+  const flyingFragment = new THREE.Matrix4();
+  rubble.getMatrixAt(0, flyingFragment);
+  assert.notDeepEqual(
+    initialFragment.elements,
+    flyingFragment.elements,
+    "wall fragments fly away",
+  );
   assert.ok(core.scale.x > initialScale, "fireball expands after impact");
   assert.deepEqual(
     camera.position,
@@ -119,10 +145,23 @@ test("VR drone launches, restores player view and completes an expanding explosi
     "flight does not take camera back",
   );
   update(8);
-  assert.equal(group.children.length, 0, "effect is cleaned up");
+  assert.equal(
+    group.getObjectByName("himars-strike"),
+    undefined,
+    "blast is cleaned up",
+  );
+  assert.ok(
+    group.getObjectByName("himars-ruins"),
+    "rubble and smoke persist after blast",
+  );
   action();
   update(0.01);
   unload();
+  assert.equal(
+    group.children.length,
+    0,
+    "world unload clears persistent aftermath",
+  );
   assert.deepEqual(rig.position, new THREE.Vector3());
   dispose();
 });
