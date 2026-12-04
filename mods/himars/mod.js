@@ -9,6 +9,67 @@ export function activate(api) {
   let world = null;
   let state = null;
   let xrSession = null;
+  let explosionBuffer = null;
+  let explosionLoading = null;
+  const soundNodes = new Set();
+
+  function prepareExplosionSound() {
+    const ctx = api.audio?.ctx;
+    if (!ctx || explosionBuffer || explosionLoading || !api.readBytes) return;
+    explosionLoading = api
+      .readBytes("audio/explosion.wav")
+      .then((bytes) => ctx.decodeAudioData(bytes.slice().buffer))
+      .then((buffer) => {
+        explosionBuffer = buffer;
+      })
+      .catch(() => {
+        /* Keep synthesized blast available if decoding fails. */
+      })
+      .finally(() => {
+        explosionLoading = null;
+      });
+  }
+
+  function stopSounds() {
+    for (const node of soundNodes) {
+      try {
+        node.stop?.();
+      } catch {
+        /* Source already ended. */
+      }
+      node.disconnect();
+    }
+    soundNodes.clear();
+  }
+
+  function playIncoming() {
+    const ctx = api.audio?.ctx,
+      bus = api.audio?.sfxBus;
+    if (!ctx || !bus || !api.audio.noise) return;
+    const start = ctx.currentTime;
+    const source = ctx.createBufferSource();
+    source.buffer = api.audio.noise;
+    source.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.Q.value = 1.2;
+    filter.frequency.setValueAtTime(1700, start);
+    filter.frequency.exponentialRampToValueAtTime(240, start + 3.2);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, start);
+    gain.gain.exponentialRampToValueAtTime(0.45, start + 3.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + 3.22);
+    source.connect(filter).connect(gain).connect(bus);
+    for (const node of [source, filter, gain]) soundNodes.add(node);
+    source.onended = () => {
+      for (const node of [source, filter, gain]) {
+        node.disconnect();
+        soundNodes.delete(node);
+      }
+    };
+    source.start();
+    source.stop(start + 3.25);
+  }
   const aftermaths = [];
 
   function clearAftermaths() {
@@ -334,6 +395,7 @@ export function activate(api) {
     return new T.LineSegments(g, m);
   }
   function dispose() {
+    stopSounds();
     restoreView();
     if (state?.interference?.mesh) state.interference.mesh.removeFromParent();
     if (state?.interference?.hud) state.interference.hud.removeFromParent();
@@ -618,11 +680,30 @@ export function activate(api) {
     return { g, core, fire, shock, smoke, debris, clouds, dust, light };
   }
   function audioBlast() {
+    const ctx = api.audio?.ctx,
+      bus = api.audio?.sfxBus;
+    if (ctx && bus && explosionBuffer) {
+      const source = ctx.createBufferSource();
+      source.buffer = explosionBuffer;
+      const gain = ctx.createGain();
+      gain.gain.value = 0.85;
+      source.connect(gain).connect(bus);
+      soundNodes.add(source);
+      soundNodes.add(gain);
+      source.onended = () => {
+        source.disconnect();
+        gain.disconnect();
+        soundNodes.delete(source);
+        soundNodes.delete(gain);
+      };
+      source.start();
+    }
     api.audio?.burst?.({ freq: 120, gain: 0.8, dur: 1.6, type: "lowpass" });
     api.audio?.burst?.({ freq: 900, gain: 0.4, dur: 0.35, type: "bandpass" });
   }
   function startDrone() {
     if (!world || state) return;
+    prepareExplosionSound();
     const angle = Math.random() * Math.PI * 2;
     const distance = 160 + Math.random() * 240;
     const p = api.player.position,
@@ -703,6 +784,7 @@ export function activate(api) {
       return;
     }
     state.mode = "flight";
+    playIncoming();
     state.t = 0;
     state.rocket = buildRocket();
     root.add(state.rocket.group);

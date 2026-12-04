@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as THREE from "three";
 import { activate } from "../mods/himars/mod.js";
 
-test("VR drone launches, restores player view and completes an expanding explosion", () => {
+test("VR drone launches, restores player view and completes an expanding explosion", async () => {
   globalThis.window = new EventTarget();
   const session = new EventTarget();
   const left = { handedness: "left", gamepad: { axes: [0, 0, 0, 0] } };
@@ -24,6 +24,34 @@ test("VR drone launches, restores player view and completes an expanding explosi
   let update, action, unload, dispose;
   let craters = 0;
   let rayOrigin;
+  const starts = [];
+  const param = () => ({
+    value: 0,
+    setValueAtTime() {},
+    exponentialRampToValueAtTime() {},
+  });
+  const node = () => ({
+    connect(next) {
+      return next;
+    },
+    disconnect() {},
+    stop() {},
+    start() {
+      starts.push(this);
+    },
+  });
+  const decoded = { duration: 5 };
+  const ctx = {
+    currentTime: 0,
+    decodeAudioData: async () => decoded,
+    createBufferSource: node,
+    createGain: () => ({ ...node(), gain: param() }),
+    createBiquadFilter: () => ({
+      ...node(),
+      frequency: param(),
+      Q: { value: 0 },
+    }),
+  };
   const world = {
     group,
     bounds: { minX: -2000, maxX: 2000, minZ: -2000, maxZ: 2000 },
@@ -60,6 +88,11 @@ test("VR drone launches, restores player view and completes an expanding explosi
   };
   activate({
     THREE,
+    audio: { ctx, sfxBus: node(), noise: {} },
+    readBytes: async (path) => {
+      assert.equal(path, "audio/explosion.wav");
+      return new Uint8Array(8);
+    },
     raw: {
       camera,
       sim,
@@ -86,6 +119,7 @@ test("VR drone launches, restores player view and completes an expanding explosi
   });
   const original = camera.position.clone();
   action();
+  await new Promise((resolve) => setImmediate(resolve));
   update(1 / 72);
   assert.ok(rayOrigin.y >= 180, "ray starts at the aerial drone");
   assert.ok(rayOrigin.distanceTo(new THREE.Vector3()) > 180);
@@ -110,6 +144,7 @@ test("VR drone launches, restores player view and completes an expanding explosi
     "tracked headset pose stays unchanged",
   );
   session.dispatchEvent(new Event("selectstart"));
+  assert.equal(starts.length, 1, "incoming sound starts on launch");
   assert.equal(camera.getObjectByName("himars-drone-hud").visible, false);
   assert.deepEqual(rig.position, new THREE.Vector3());
   assert.equal(sim.step, originalStep);
@@ -117,6 +152,8 @@ test("VR drone launches, restores player view and completes an expanding explosi
   const positionAfterLaunch = camera.position.clone();
   update(3.3);
   assert.equal(craters, 1);
+  assert.equal(starts.length, 2, "explosion recording starts on impact");
+  assert.equal(starts[1].buffer, decoded);
   const ruins = group.getObjectByName("himars-ruins");
   const rubble = ruins.getObjectByName("himars-building-fragments");
   assert.ok(rubble.count > 30, "building creates wall and floor fragments");
