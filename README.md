@@ -5,6 +5,7 @@
 ## Карты
 
 - **Шаля** (`shalya`) — карта 7,9 × 7,9 км с данными OpenStreetMap и рельефом. Доступна в каталоге `seaz96/seaz-slop-mods`.
+- **Верхняя Пышма** (`verhnyaya-pyshma`) — карта 6,7 × 6,7 км с данными OpenStreetMap и рельефом.
 
 ## HIMARS: удар с БПЛА
 
