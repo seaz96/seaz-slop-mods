@@ -6,6 +6,16 @@ import { activate } from "../mods/himars/mod.js";
 test("VR drone launches, restores player view and completes an expanding explosion", () => {
   globalThis.window = new EventTarget();
   const session = new EventTarget();
+  const left = { handedness: "left", gamepad: { axes: [0, 0, 0, 0] } };
+  session.inputSources = [left];
+  const sim = {
+    player: { pos: new THREE.Vector3(), vel: new THREE.Vector3() },
+    step() {
+      this.player.pos.x += 10;
+    },
+  };
+  const originalStep = sim.step;
+  const body = new THREE.Group();
   const rig = new THREE.Group();
   const camera = new THREE.PerspectiveCamera();
   camera.position.set(0, 1.6, 0);
@@ -38,6 +48,8 @@ test("VR drone launches, restores player view and completes an expanding explosi
     THREE,
     raw: {
       camera,
+      sim,
+      game: { cape: { mesh: body } },
       renderer: { xr: { isPresenting: true, getSession: () => session } },
     },
     player: { position: new THREE.Vector3() },
@@ -63,6 +75,21 @@ test("VR drone launches, restores player view and completes an expanding explosi
   update(1 / 72);
   assert.ok(rayOrigin.y >= 180, "ray starts at the aerial drone");
   assert.ok(rayOrigin.distanceTo(new THREE.Vector3()) > 180);
+  assert.ok(
+    Math.abs(camera.getWorldDirection(new THREE.Vector3()).y) < 0.001,
+    "view starts level",
+  );
+  assert.equal(body.visible, false);
+  sim.step();
+  assert.equal(sim.player.pos.x, 0, "body stays at original position");
+  const beforeMove = rayOrigin.clone();
+  left.gamepad.axes[3] = -1;
+  update(0.1);
+  assert.ok(
+    rayOrigin.distanceTo(beforeMove) > 8,
+    "left stick moves aerial observer",
+  );
+  left.gamepad.axes[3] = 0;
   assert.deepEqual(
     camera.position,
     original,
@@ -71,6 +98,8 @@ test("VR drone launches, restores player view and completes an expanding explosi
   session.dispatchEvent(new Event("selectstart"));
   assert.equal(camera.getObjectByName("himars-drone-hud").visible, false);
   assert.deepEqual(rig.position, new THREE.Vector3());
+  assert.equal(sim.step, originalStep);
+  assert.equal(body.visible, true);
   const positionAfterLaunch = camera.position.clone();
   update(3.3);
   assert.equal(craters, 1);
@@ -89,7 +118,7 @@ test("VR drone launches, restores player view and completes an expanding explosi
     positionAfterLaunch,
     "flight does not take camera back",
   );
-  update(5);
+  update(8);
   assert.equal(group.children.length, 0, "effect is cleaned up");
   action();
   update(0.01);

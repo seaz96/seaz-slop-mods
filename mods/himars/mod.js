@@ -18,6 +18,14 @@ export function activate(api) {
   function restoreView() {
     if (!state?.view) return;
     const saved = state.view;
+    if (state.sim && state.sim.step === state.frozenStep)
+      state.sim.step = state.originalStep;
+    if (state.sim && state.bodyPosition) {
+      state.sim.player.pos.copy(state.bodyPosition);
+      state.sim.player.vel.set(0, 0, 0);
+    }
+    for (const [object, visible] of state.hiddenObjects || [])
+      object.visible = visible;
     camera.position.copy(saved.position);
     camera.quaternion.copy(saved.quaternion);
     camera.fov = saved.fov;
@@ -46,7 +54,6 @@ export function activate(api) {
     } else {
       camera.position.copy(state.dronePosition);
       camera.parent?.worldToLocal(camera.position);
-      camera.lookAt(state.x, ground(state.x, state.z), state.z);
     }
   }
 
@@ -308,7 +315,45 @@ export function activate(api) {
     }
     g.visible = false;
     root.add(g);
-    return { g, core, fire, shock, smoke, debris };
+    const clouds = [];
+    const cloudGeometry = new T.SphereGeometry(1, 12, 8);
+    geometries.push(cloudGeometry);
+    for (let i = 0; i < 24; i++) {
+      const angle = (i * Math.PI * 2) / 24;
+      const cloud = new T.Mesh(
+        cloudGeometry,
+        mat({
+          color: i < 12 ? 0xff8425 : 0x665b50,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+        }),
+      );
+      cloud.userData = {
+        angle,
+        radius: 12 + Math.random() * 20,
+        lift: 12 + Math.random() * 25,
+        hot: i < 12,
+      };
+      g.add(cloud);
+      clouds.push(cloud);
+    }
+    const dust = mesh(
+      new T.TorusGeometry(1, 0.16, 8, 64),
+      mat({
+        color: 0xab9577,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+      }),
+    );
+    dust.rotation.x = Math.PI / 2;
+    dust.position.y = 3;
+    g.add(dust);
+    const light = new T.PointLight(0xff9d36, 0, 360, 1);
+    light.position.y = 20;
+    g.add(light);
+    return { g, core, fire, shock, smoke, debris, clouds, dust, light };
   }
   function audioBlast() {
     api.audio?.burst?.({ freq: 120, gain: 0.8, dur: 1.6, type: "lowpass" });
@@ -340,12 +385,8 @@ export function activate(api) {
       ground(x, z) + 180 + Math.random() * 80,
       z + 100,
     );
-    const observer = new T.PerspectiveCamera();
-    observer.position.copy(dronePosition);
-    observer.lookAt(x, ground(x, z), z);
-    const droneOrientation = observer.quaternion
-      .clone()
-      .multiply(camera.quaternion.clone().invert());
+    const droneOrientation =
+      camera.parent?.quaternion.clone() || new T.Quaternion();
     state = {
       mode: "drone",
       t: 0,
@@ -361,6 +402,27 @@ export function activate(api) {
       dronePosition,
       droneOrientation,
     };
+    const sim = api.raw.sim;
+    if (sim) {
+      state.sim = sim;
+      state.bodyPosition = sim.player.pos.clone();
+      state.originalStep = sim.step;
+      state.frozenStep = () => {
+        sim.player.pos.copy(state.bodyPosition);
+        sim.player.vel.set(0, 0, 0);
+      };
+      sim.step = state.frozenStep;
+    }
+    const game = api.raw.game;
+    state.hiddenObjects = [
+      game?.cape?.mesh,
+      game?.belt?.group,
+      ...(game?.hands || []).map((h) => h.root),
+      ...(game?.cables || []).map((c) => c.group),
+    ]
+      .filter(Boolean)
+      .map((object) => [object, object.visible]);
+    state.drone.visible = false;
     placeDroneView();
     api.ui.showBanner(
       "БПЛА HIMARS",
@@ -370,6 +432,14 @@ export function activate(api) {
   }
   function launch() {
     if (!state || state.mode !== "drone") return;
+    if (!state.targetValid) {
+      api.ui.showBanner(
+        "Нет цели",
+        "Посмотри на землю или здание, затем нажми курок",
+        2,
+      );
+      return;
+    }
     state.mode = "flight";
     state.t = 0;
     state.rocket = buildRocket();
@@ -442,6 +512,11 @@ export function activate(api) {
     state.t += dt;
     updateXrSession();
     if (state.mode === "drone") {
+      for (const [object] of state.hiddenObjects) object.visible = false;
+      if (state.sim) {
+        state.sim.player.pos.copy(state.bodyPosition);
+        state.sim.player.vel.set(0, 0, 0);
+      }
       const speed = dt * 90;
       let dx = 0,
         dz = 0;
@@ -449,16 +524,59 @@ export function activate(api) {
       if (keys.has("KeyD") || keys.has("ArrowRight")) dx += speed;
       if (keys.has("KeyW") || keys.has("ArrowUp")) dz -= speed;
       if (keys.has("KeyS") || keys.has("ArrowDown")) dz += speed;
+      const sources = api.raw.renderer.xr.getSession?.()?.inputSources || [];
+      let sideways = dx / speed || 0,
+        forward = -dz / speed || 0,
+        climb = 0;
+      for (const source of sources) {
+        const axes = source.gamepad?.axes || [];
+        const axis = (index) =>
+          Math.abs(axes[index] || 0) > 0.15 ? axes[index] : 0;
+        if (source.handedness === "left") {
+          sideways += axis(2);
+          forward -= axis(3);
+        }
+        if (source.handedness === "right") {
+          state.droneOrientation.premultiply(
+            new T.Quaternion().setFromAxisAngle(
+              new T.Vector3(0, 1, 0),
+              -axis(2) * dt * 1.3,
+            ),
+          );
+          climb = -axis(3) * speed;
+        }
+      }
+      placeDroneView();
+      const direction = camera.getWorldDirection(new T.Vector3());
+      direction.y = 0;
+      if (direction.lengthSq() < 0.001) direction.set(0, 0, -1);
+      direction.normalize();
+      const right = new T.Vector3().crossVectors(
+        direction,
+        new T.Vector3(0, 1, 0),
+      );
+      state.dronePosition
+        .addScaledVector(direction, forward * speed)
+        .addScaledVector(right, sideways * speed);
+      [state.dronePosition.x, state.dronePosition.z] = clampTarget(
+        state.dronePosition.x,
+        state.dronePosition.z,
+      );
+      state.dronePosition.y = Math.max(
+        ground(state.dronePosition.x, state.dronePosition.z) + 35,
+        state.dronePosition.y + climb,
+      );
       // В VR точка наведения следует за направлением головы: смотри на нужный квартал.
-      if (api.raw.renderer?.xr?.isPresenting) {
+      {
         placeDroneView();
         const aim = camera.getWorldDirection(v2).normalize();
         const origin = camera.getWorldPosition(new T.Vector3());
         const hit = world.raw?.collision?.raycast?.(origin, aim, 3000);
+        state.targetValid = Boolean(hit?.point);
+        state.ret.group.visible = state.targetValid;
         if (hit?.point)
           [state.x, state.z] = clampTarget(hit.point.x, hit.point.z);
       }
-      [state.x, state.z] = clampTarget(state.x + dx, state.z + dz);
       const y = ground(state.x, state.z);
       state.ret.group.position.set(state.x, y + 0.6, state.z);
       state.drone.position.set(state.x, y + 85, state.z);
@@ -522,7 +640,37 @@ export function activate(api) {
       ex.fire.material.opacity = Math.max(0, 0.9 - e / 2);
       ex.shock.material.opacity = Math.max(0, 0.8 - e / 2.5);
       ex.smoke.material.opacity = Math.max(0, 0.45 - e / 5);
-      if (e > 5) {
+      ex.core.position.y = 10 + e * 10;
+      ex.fire.position.y = 14 + e * 15;
+      ex.smoke.position.y = 20 + e * 20;
+      ex.smoke.scale.set(18 + e * 7, 24 + e * 12, 18 + e * 7);
+      ex.smoke.material.opacity = Math.max(0, 0.65 * (1 - e / 8));
+      ex.shock.position.y = 2;
+      ex.shock.scale.setScalar(1 + e * 28);
+      ex.dust.scale.set(8 + e * 32, 8 + e * 32, 5 + e * 3);
+      ex.dust.material.opacity = Math.max(0, 0.7 * (1 - e / 5));
+      ex.light.intensity = 140 * Math.exp(-e * 3);
+      for (const cloud of ex.clouds) {
+        const d = cloud.userData,
+          spread = d.radius + e * (d.hot ? 10 : 17);
+        cloud.position.set(
+          Math.cos(d.angle) * spread,
+          8 + e * d.lift,
+          Math.sin(d.angle) * spread,
+        );
+        cloud.scale.setScalar(4 + Math.sqrt(e) * (d.hot ? 13 : 18));
+        cloud.material.opacity = Math.max(
+          0,
+          (d.hot ? 0.85 : 0.5) * (1 - e / (d.hot ? 2.8 : 8)),
+        );
+        if (d.hot)
+          cloud.material.color.setHSL(
+            0.07 * (1 - Math.min(e / 3, 1)),
+            1,
+            Math.max(0.15, 0.55 - e * 0.14),
+          );
+      }
+      if (e > 8) {
         finish();
         return;
       }
