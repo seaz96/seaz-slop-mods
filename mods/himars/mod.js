@@ -7,6 +7,7 @@ export function activate(api) {
   const geometries = [], materials = [];
   let world = null;
   let state = null;
+  let xrSession = null;
   const keys = new Set();
   const v = new T.Vector3(), v2 = new T.Vector3(), q = new T.Quaternion();
   const down = new T.Vector3(0, -1, 0);
@@ -15,6 +16,8 @@ export function activate(api) {
   function mesh(g, m) { geometries.push(g); return new T.Mesh(g, m); }
   function dispose() {
     if (state?.interference?.mesh) state.interference.mesh.removeFromParent();
+    if (state?.interference?.hud) state.interference.hud.removeFromParent();
+    if (xrSession) { xrSession.removeEventListener('selectstart', xrSelect); xrSession.removeEventListener('squeezestart', xrSelect); xrSession = null; }
     if (state?.origFov) { api.raw.camera.fov = state.origFov; api.raw.camera.updateProjectionMatrix(); }
     root.removeFromParent();
     root.clear();
@@ -41,7 +44,13 @@ export function activate(api) {
   function addInterference() {
     const geo = new T.SphereGeometry(.22, 16, 8);
     const m = mat({color: 0x8ac7ff, transparent: true, opacity: 0, side: T.BackSide, depthTest: false, depthWrite: false, fog: false});
-    const s = mesh(geo, m); s.renderOrder = 20; s.frustumCulled = false; api.raw.camera.add(s); return {mesh:s, mat:m};
+    const s = mesh(geo, m); s.renderOrder = 20; s.frustumCulled = false; api.raw.camera.add(s);
+    const hud = new T.Group(); hud.name = 'himars-drone-hud'; hud.position.set(0, 0, -1.6);
+    const lineMat = mat({color:0xffd34e, transparent:true, opacity:.9, depthTest:false, depthWrite:false});
+    const circle = mesh(new T.RingGeometry(.105,.112,48), lineMat); hud.add(circle);
+    const cross = mesh(new T.BufferGeometry(), lineMat); cross.geometry.setAttribute('position', new T.BufferAttribute(new Float32Array([-.22,0,0,-.055,0,0,.055,0,0,.22,0,0,0,-.22,0,0,.055,0,0,.22]),3)); hud.add(cross);
+    for (let i=0;i<7;i++) { const scan=mesh(new T.PlaneGeometry(1.7,.006), mat({color:0x9bd5ff,transparent:true,opacity:.055,depthTest:false,depthWrite:false})); scan.position.y=.36-i*.12; hud.add(scan); }
+    hud.renderOrder=21; api.raw.camera.add(hud); return {mesh:s, mat:m, hud};
   }
   function buildDrone() {
     const g = new T.Group();
@@ -88,6 +97,14 @@ export function activate(api) {
     state.mode='flight'; state.t=0; state.rocket=buildRocket(); root.add(state.rocket.group); state.explosion=buildExplosion(state.x,state.z,ground(state.x,state.z));
     state.ret.group.visible=false; state.drone.visible=false; api.ui.showBanner('HIMARS: ракета запущена','Удар по отмеченной точке',2); api.audio?.click?.(110, .2, .5);
   }
+  function xrSelect() { if (state?.mode === 'drone') launch(); }
+  function updateXrSession() {
+    const session = api.raw.renderer?.xr?.getSession?.();
+    if (session === xrSession) return;
+    if (xrSession) { xrSession.removeEventListener('selectstart', xrSelect); xrSession.removeEventListener('squeezestart', xrSelect); }
+    xrSession = session;
+    if (xrSession) { xrSession.addEventListener('selectstart', xrSelect); xrSession.addEventListener('squeezestart', xrSelect); }
+  }
   function finish() { dispose(); api.ui.showBanner('Удар завершён','Квартал поражён ракетой HIMARS',2); }
   function input(e, on) { if (on) keys.add(e.code); else keys.delete(e.code); if (on && e.code==='Escape' && state) { e.preventDefault(); dispose(); } if (on && e.code==='Space' && state?.mode==='drone') { e.preventDefault(); launch(); } }
   const keyDown=e=>input(e,true), keyUp=e=>input(e,false);
@@ -97,11 +114,19 @@ export function activate(api) {
   api.onUpdate(dt=>{
     if (!state || !world) return;
     state.t+=dt;
+    updateXrSession();
     if (state.mode==='drone') {
       const speed=dt*90; let dx=0,dz=0; if(keys.has('KeyA')||keys.has('ArrowLeft'))dx-=speed; if(keys.has('KeyD')||keys.has('ArrowRight'))dx+=speed; if(keys.has('KeyW')||keys.has('ArrowUp'))dz-=speed; if(keys.has('KeyS')||keys.has('ArrowDown'))dz+=speed;
+      // В VR точка наведения следует за направлением головы: смотри на нужный квартал.
+      if (api.raw.renderer?.xr?.isPresenting) {
+        const aim = api.player.lookDirection(v2).normalize();
+        const hit = world.raw?.collision?.raycast?.(api.player.position, aim, 1800);
+        if (hit?.point) [state.x,state.z]=clampTarget(hit.point.x,hit.point.z);
+      }
       [state.x,state.z]=clampTarget(state.x+dx,state.z+dz); const y=ground(state.x,state.z); state.ret.group.position.set(state.x,y+.6,state.z); state.drone.position.set(state.x,y+85,state.z); state.drone.rotation.y+=dt*1.5;
       api.raw.camera.position.set(state.x+16,y+78,state.z+24); v.set(state.x,y,state.z); api.raw.camera.lookAt(v); api.raw.camera.fov=52; api.raw.camera.updateProjectionMatrix();
       state.interference.mat.opacity=.10+.10*Math.random(); state.interference.mesh.visible=true;
+      state.interference.hud.children.forEach((o,i)=>{ if (o.material) o.material.opacity = i===0 ? .9 : (.045 + Math.random()*.045); });
     } else if (state.mode==='flight') {
       const u=T.MathUtils.clamp(state.t/3.2,0,1), y=ground(state.x,state.z); const sx=state.x-220, sz=state.z-150;
       const pos=new T.Vector3(T.MathUtils.lerp(sx,state.x,u),T.MathUtils.lerp(y+130,y+2,u*u)+Math.sin(u*Math.PI)*90,T.MathUtils.lerp(sz,state.z,u)); state.rocket.group.position.copy(pos); v2.set(state.x-pos.x,y-pos.y,state.z-pos.z).normalize(); q.setFromUnitVectors(new T.Vector3(1,0,0),v2); state.rocket.group.quaternion.copy(q); state.rocket.flame.scale.x=.8+Math.random()*.4;
