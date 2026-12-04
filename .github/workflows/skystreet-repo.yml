@@ -2,11 +2,11 @@ name: Skystreet Repo
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths:
-      - 'maps/**'
-      - 'mods/**'
-      - 'repo.config.json'
+      - "maps/**"
+      - "mods/**"
+      - "repo.config.json"
   workflow_dispatch:
 
 permissions:

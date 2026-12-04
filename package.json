@@ -1,0 +1,14 @@
+{
+  "name": "seaz-slop-mods",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "prettier": "3.8.1",
+    "three": "0.187.0"
+  }
+}
