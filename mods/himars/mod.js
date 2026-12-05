@@ -958,6 +958,14 @@ export function activate(api) {
         state.rocket.group.visible = false;
         state.explosion.g.visible = true;
         state.t = 0;
+        // Shared scene event: optional enemy mods can receive blast damage.
+        world.group.dispatchEvent({
+          type: "seaz-himars-impact",
+          x: state.x,
+          y,
+          z: state.z,
+          radius: 90,
+        });
         world.carveCrater({
           x: state.x,
           z: state.z,

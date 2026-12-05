@@ -1,0 +1,10 @@
+{
+  "format": "flymod",
+  "version": 2,
+  "id": "titan",
+  "title": "Охота на титана",
+  "description": "55-метровый титан: уклоняйся от рук, проведи клинком по затылку четыре раза или вызови HIMARS",
+  "author": "seaz96",
+  "modVersion": "1.0.0",
+  "entry": "mod.js"
+}

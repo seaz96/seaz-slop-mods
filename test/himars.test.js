@@ -21,6 +21,10 @@ test("VR drone launches, restores player view and completes an expanding explosi
   camera.position.set(0, 1.6, 0);
   rig.add(camera);
   const group = new THREE.Group();
+  const impacts = [];
+  group.addEventListener("seaz-himars-impact", (event) => {
+    impacts.push({ x: event.x, y: event.y, z: event.z, radius: event.radius });
+  });
   let update, action, unload, dispose;
   let craters = 0;
   let rayOrigin;
@@ -152,6 +156,7 @@ test("VR drone launches, restores player view and completes an expanding explosi
   const positionAfterLaunch = camera.position.clone();
   update(3.3);
   assert.equal(craters, 1);
+  assert.deepEqual(impacts, [{ x: 100, y: 0, z: 100, radius: 90 }]);
   assert.equal(starts.length, 2, "explosion recording starts on impact");
   assert.equal(starts[1].buffer, decoded);
   const ruins = group.getObjectByName("himars-ruins");
@@ -182,6 +187,7 @@ test("VR drone launches, restores player view and completes an expanding explosi
     "flight does not take camera back",
   );
   update(8);
+  assert.equal(impacts.length, 1, "blast damage is emitted once per missile");
   assert.equal(
     group.getObjectByName("himars-strike"),
     undefined,
