@@ -4,6 +4,8 @@ export function activate(api) {
   let world = null,
     boss = null;
   const sounds = new Set();
+  const titans = [];
+  let spawnCount = 0;
   const up = new T.Vector3(0, 1, 0);
   const v = () => new T.Vector3();
   const clamp = T.MathUtils.clamp;
@@ -18,10 +20,11 @@ export function activate(api) {
   function withoutTitan(fn) {
     const collision = world?.raw?.collision;
     const hidden = [];
-    if (collision?.meshes && boss)
-      for (const mesh of boss.colliders) {
-        if (collision.meshes.delete(mesh)) hidden.push(mesh);
-      }
+    if (collision?.meshes)
+      for (const titan of titans)
+        for (const mesh of titan.colliders) {
+          if (collision.meshes.delete(mesh)) hidden.push(mesh);
+        }
     try {
       return fn();
     } finally {
@@ -67,14 +70,27 @@ export function activate(api) {
   }
 
   function resolveTitan(center, radius, onContact, previous = null) {
-    if (!boss || boss.hp <= 0) return false;
-    const bodyCenter = boss.root.position.clone().addScaledVector(up, 28);
-    const nearest = previous
-      ? new T.Line3(previous, center).closestPointToPoint(bodyCenter, true, v())
-      : center;
-    if (nearest.distanceToSquared(bodyCenter) > (55 + radius) ** 2)
-      return false;
-    const shapes = boss.solids.map((shape) => solidInverse(shape, radius));
+    const nearby = titans.filter((titan) => {
+      if (titan.hp <= 0) return false;
+      const bodyCenter = titan.root.position
+        .clone()
+        .addScaledVector(up, 28 * titan.scale);
+      const nearest = previous
+        ? new T.Line3(previous, center).closestPointToPoint(
+            bodyCenter,
+            true,
+            v(),
+          )
+        : center;
+      return (
+        nearest.distanceToSquared(bodyCenter) <=
+        (65 * titan.scale * titan.width + radius) ** 2
+      );
+    });
+    if (!nearby.length) return false;
+    const shapes = nearby.flatMap((titan) =>
+      titan.solids.map((shape) => solidInverse(shape, radius)),
+    );
     const start = center.clone();
     let hit = false;
     // Sweep from the last physics sample: a fast blade run must slide along the
@@ -177,7 +193,13 @@ export function activate(api) {
       // unloaded terrain samples instead of producing an infinite correction.
       if (!outward) {
         outward = up;
-        best = Math.max(0, boss.root.position.y + 57 + radius - center.y);
+        best =
+          Math.max(
+            ...nearby.map((titan) => titan.root.position.y + 65 * titan.scale),
+            center.y,
+          ) +
+          radius -
+          center.y;
       }
       center.addScaledVector(outward, best + 0.003);
       onContact?.(outward);
@@ -254,8 +276,11 @@ export function activate(api) {
   }
 
   function releaseAnchors() {
-    for (const hook of anchors.keys()) hook.release();
-    anchors.clear();
+    for (const [hook, anchor] of anchors)
+      if (anchor.titan === boss) {
+        hook.release();
+        anchors.delete(hook);
+      }
   }
 
   function captureAnchors() {
@@ -285,7 +310,12 @@ export function activate(api) {
                 ) - 0.5,
               ) < 0.01;
         if (!surface) continue;
-        anchors.set(hook, { mesh, point, last: hook.anchor.clone() });
+        anchors.set(hook, {
+          titan: boss,
+          mesh,
+          point,
+          last: hook.anchor.clone(),
+        });
         break;
       }
     }
@@ -293,14 +323,14 @@ export function activate(api) {
 
   function moveAnchors() {
     for (const [hook, anchor] of anchors) {
+      if (anchor.titan !== boss) continue;
       hook.anchor.copy(anchor.mesh.localToWorld(anchor.point.clone()));
       anchor.last.copy(hook.anchor);
     }
   }
 
-  function stopSounds() {
-    for (const sound of sounds) sound();
-    sounds.clear();
+  function stopSounds(owner = null) {
+    for (const sound of sounds) if (!owner || sound.owner === owner) sound();
   }
 
   function roar(hurt = false) {
@@ -314,8 +344,12 @@ export function activate(api) {
     const t = ctx.currentTime,
       duration = hurt ? 0.8 : 2.4;
     oscillator.type = "sawtooth";
-    oscillator.frequency.setValueAtTime(hurt ? 100 : 48, t);
-    oscillator.frequency.exponentialRampToValueAtTime(26, t + duration);
+    const pitch = Math.sqrt(55 / boss.height);
+    oscillator.frequency.setValueAtTime((hurt ? 100 : 48) * pitch, t);
+    oscillator.frequency.exponentialRampToValueAtTime(
+      (hurt ? 38 : 26) * pitch,
+      t + duration,
+    );
     filter.type = "lowpass";
     filter.frequency.setValueAtTime(hurt ? 1100 : 650, t);
     filter.frequency.exponentialRampToValueAtTime(100, t + duration);
@@ -326,16 +360,43 @@ export function activate(api) {
     );
     gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
     oscillator.connect(filter).connect(gain).connect(bus);
+    const extras = [];
+    if (api.audio.noise && ctx.createBufferSource) {
+      const noise = ctx.createBufferSource(),
+        level = ctx.createGain();
+      noise.buffer = api.audio.noise;
+      noise.loop = true;
+      level.gain.value = 0.25;
+      noise.connect(level).connect(filter);
+      noise.start();
+      noise.stop(t + duration);
+      extras.push(noise, level);
+    }
+    if (ctx.createOscillator) {
+      const growl = ctx.createOscillator(),
+        depth = ctx.createGain();
+      growl.frequency.value = hurt ? 23 : 14;
+      depth.gain.value = 90;
+      growl.connect(depth).connect(filter.frequency);
+      growl.start();
+      growl.stop(t + duration);
+      extras.push(growl, depth);
+    }
     let stopped = false;
     const stop = () => {
       if (stopped) return;
       stopped = true;
       oscillator.stop();
       oscillator.disconnect();
+      for (const node of extras) {
+        node.stop?.();
+        node.disconnect();
+      }
       filter.disconnect();
       gain.disconnect();
       sounds.delete(stop);
     };
+    stop.owner = boss;
     sounds.add(stop);
     oscillator.onended = stop;
     oscillator.start();
@@ -343,25 +404,71 @@ export function activate(api) {
   }
 
   function clear() {
-    sphereHistory = new WeakMap();
-    stopSounds();
+    stopSounds(boss);
     releaseAnchors();
     if (!boss) return;
     for (const mesh of boss.colliders) world?.raw?.collision?.removeMesh(mesh);
     boss.root.removeFromParent();
     for (const resource of boss.resources) resource.dispose();
+    titans.splice(titans.indexOf(boss), 1);
     boss = null;
   }
 
   function spawn() {
     if (!world) return;
-    if (boss && boss.hp > 0) {
-      api.ui.showBanner("Титан уже здесь", `Осталось ударов: ${boss.hp}`, 2);
-      return;
-    }
-    clear();
+    const types = [
+      {
+        id: "runner",
+        title: "Проворный",
+        min: 20,
+        max: 35,
+        width: 0.8,
+        speed: 1.5,
+        skin: 0xc3a285,
+        muscle: 0x9a4f49,
+        steam: false,
+      },
+      {
+        id: "brute",
+        title: "Тяжеловес",
+        min: 45,
+        max: 70,
+        width: 1.3,
+        speed: 0.7,
+        skin: 0x9e8a73,
+        muscle: 0x624f48,
+        steam: false,
+      },
+      {
+        id: "classic",
+        title: "Обычный",
+        min: 40,
+        max: 70,
+        width: 1,
+        speed: 1,
+        skin: 0xb78b70,
+        muscle: 0x863e37,
+        steam: false,
+      },
+      {
+        id: "steam",
+        title: "Паровой",
+        min: 60,
+        max: 85,
+        width: 1.08,
+        speed: 0.65,
+        skin: 0xab5d50,
+        muscle: 0x682b27,
+        steam: true,
+      },
+    ];
+    const type = types[Math.floor(Math.random() * types.length)];
+    const height = type.min + Math.random() * (type.max - type.min);
+    const scale = height / 55;
     const root = new T.Group();
     root.name = "titan";
+
+    root.userData = { type: type.id, height, hits: 0 };
     const resources = [],
       colliders = [];
     const own = (r) => {
@@ -370,8 +477,8 @@ export function activate(api) {
     };
     const mat = (color) =>
       own(new T.MeshLambertMaterial({ color, transparent: true }));
-    const skin = mat(0xb78b70),
-      muscle = mat(0x863e37),
+    const skin = mat(type.skin),
+      muscle = mat(type.muscle),
       bone = mat(0xe4cfad);
     const dark = mat(0x251d1b),
       eye = mat(0xffdf8a),
@@ -382,8 +489,15 @@ export function activate(api) {
       const mesh = new T.Mesh(geometry, material);
       mesh.position.set(...position);
       mesh.scale.set(...scale);
+      // Widen anatomy locally, keeping the animated skeleton uniformly scaled.
+      // A stretched parent would shear rotating limbs and break solid collision.
+      mesh.position.x *= type.width;
+      mesh.scale.x *= type.width;
       parent.add(mesh);
-      if (collide) colliders.push(mesh);
+      if (collide) {
+        mesh.userData.titanBody = true;
+        colliders.push(mesh);
+      }
       return mesh;
     }
     const ellipsoid = (p, m, pos, size, c = true) =>
@@ -393,7 +507,7 @@ export function activate(api) {
       const hip = new T.Group(),
         knee = new T.Group();
       hip.name = side < 0 ? "titan-left-leg" : "titan-right-leg";
-      hip.position.set(side * 3.3, 22, 0);
+      hip.position.set(side * 3.3 * type.width, 22, 0);
       root.add(hip);
       ellipsoid(hip, muscle, [0, -6, 0], [3, 6, 3]);
       knee.position.y = -11;
@@ -444,7 +558,7 @@ export function activate(api) {
       const pivot = new T.Group(),
         elbow = new T.Group();
       pivot.name = side < 0 ? "titan-left-arm" : "titan-right-arm";
-      pivot.position.set(side * 8, 39, 0);
+      pivot.position.set(side * 8 * type.width, 39, 0);
       root.add(pivot);
       ellipsoid(pivot, skin, [0, -5, 0], [2.5, 6.5, 2.5]);
       elbow.position.y = -11;
@@ -466,11 +580,54 @@ export function activate(api) {
         previous: null,
       });
     }
+    if (type.id === "brute") {
+      for (const side of [-1, 1])
+        for (let i = 0; i < 3; i++)
+          ellipsoid(
+            root,
+            bone,
+            [side * (5.5 - i), 39 - i * 2.7, 3.8],
+            [2.4, 1.3, 1.4],
+          );
+      head.scale.set(1.15, 0.85, 1.1);
+    } else if (type.id === "runner") {
+      head.scale.set(0.85, 1.18, 0.9);
+      for (const side of [-1, 1])
+        ellipsoid(head, dark, [side * 2.8, 6, -1], [1.1, 2.4, 1.6]);
+    } else if (type.steam) {
+      for (const side of [-1, 1])
+        for (let i = 0; i < 5; i++)
+          ellipsoid(root, bone, [side * 4, 28 + i * 2.3, 3.8], [3, 0.55, 0.9]);
+    }
+    root.scale.setScalar(scale);
     const direction = api.player.lookDirection(v());
     direction.y = 0;
     if (direction.lengthSq() < 0.01) direction.set(0, 0, -1);
     direction.normalize();
-    root.position.copy(api.player.position).addScaledVector(direction, 75);
+    const angle = spawnCount++ * 2.399963;
+    direction.applyAxisAngle(up, angle);
+    root.position
+      .copy(api.player.position)
+      .addScaledVector(direction, 75 + height * 0.35);
+    // Repeated summons spread around the player instead of sharing one body.
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (
+        !titans.some(
+          (t) =>
+            t.hp > 0 &&
+            Math.hypot(
+              t.root.position.x - root.position.x,
+              t.root.position.z - root.position.z,
+            ) <
+              14 * (scale + t.scale),
+        )
+      )
+        break;
+      direction.applyAxisAngle(up, 0.6);
+      root.position
+        .copy(api.player.position)
+        .addScaledVector(direction, 75 + height * 0.35 + attempt * 15);
+    }
     const bounds = world.bounds;
     if (bounds)
       for (const axis of ["x", "z"]) {
@@ -488,6 +645,15 @@ export function activate(api) {
     for (const mesh of colliders) world.raw?.collision?.addMesh(mesh);
     boss = {
       root,
+      type,
+      height,
+      scale,
+      width: type.width,
+      cuts: [],
+      steamAt: 4 + Math.random() * 3,
+      steamTime: 0,
+      steamCloud: null,
+      lastCrush: root.position.clone().addScalar(100),
       resources,
       colliders,
       solids: [],
@@ -508,19 +674,137 @@ export function activate(api) {
       roarAt: 6,
       death: 0,
     };
+    titans.push(boss);
     refreshSolids();
     roar();
     api.ui.showBanner(
-      "Титан появился!",
-      "Четыре прохода клинком по красному затылку · HIMARS: −2",
+      `${type.title}: ${Math.round(height)} м`,
+      "Четыре прохода по затылку · T — ещё титан",
       6,
     );
   }
 
-  function damage(amount) {
+  function addCut() {
+    const index = boss.cuts.length;
+    const y = -0.65 + index * 0.43,
+      span = Math.sqrt(1 - y * y) * 0.88;
+    const points = [];
+    for (let i = 0; i <= 12; i++) {
+      const x = -span + (span * 2 * i) / 12;
+      const yy = y + x * 0.09;
+      points.push(
+        new T.Vector3(
+          x,
+          yy,
+          -Math.sqrt(Math.max(0.01, 1 - x * x - yy * yy)) - 0.04,
+        ),
+      );
+    }
+    const curve = new T.CatmullRomCurve3(points);
+    const group = new T.Group();
+    group.name = "titan-neck-cut";
+    for (const [radius, color] of [
+      [0.08, 0x2a0808],
+      [0.033, 0xf16a52],
+    ]) {
+      const geometry = new T.TubeGeometry(curve, 12, radius, 5, false);
+      const material = new T.MeshBasicMaterial({ color, transparent: true });
+      boss.resources.push(geometry, material);
+      group.add(new T.Mesh(geometry, material));
+    }
+    boss.nape.add(group);
+    boss.cuts.push(group);
+  }
+
+  function steam(dt) {
+    const s = boss;
+    if (!s.type.steam) return;
+    if (!s.steamCloud) {
+      const geometry = new T.SphereGeometry(1, 8, 6);
+      const material = new T.MeshLambertMaterial({
+        color: 0xe9e6db,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const cloud = new T.InstancedMesh(geometry, material, 24);
+      cloud.name = "titan-steam";
+      cloud.frustumCulled = false;
+      cloud.instanceMatrix.setUsage(T.DynamicDrawUsage);
+      s.resources.push(geometry, material, cloud);
+      cloud.visible = false;
+      s.root.add(cloud);
+      s.steamCloud = cloud;
+    }
+    if (s.time >= s.steamAt && s.steamTime <= 0) {
+      s.steamTime = 3.5;
+      s.steamHitAt = 0;
+      s.steamAt = s.time + 10 + Math.random() * 5;
+      api.audio?.burst?.({
+        freq: 1800,
+        gain: 0.35,
+        dur: 2.5,
+        type: "bandpass",
+      });
+      roar();
+    }
+    s.steamTime = Math.max(0, s.steamTime - dt);
+    s.steamCloud.visible = s.steamTime > 0;
+    if (!s.steamCloud.visible) return;
+    const elapsed = 3.5 - s.steamTime;
+    const puff = new T.Object3D();
+    for (let i = 0; i < 24; i++) {
+      const angle = i * 2.399963,
+        level = 22 + (i % 6) * 5,
+        phase = i / 24;
+      const radius = 7 + elapsed * 5 + phase * 6;
+      puff.position.set(
+        Math.cos(angle) * radius,
+        level + elapsed * 4,
+        Math.sin(angle) * radius,
+      );
+      puff.scale.setScalar(2.5 + elapsed * 2 + phase * 2);
+      puff.updateMatrix();
+      s.steamCloud.setMatrixAt(i, puff.matrix);
+    }
+    s.steamCloud.instanceMatrix.needsUpdate = true;
+    s.steamCloud.material.opacity = Math.min(
+      0.35,
+      elapsed * 0.5,
+      s.steamTime * 0.3,
+    );
+    const offset = api.player.position
+      .clone()
+      .sub(s.root.position)
+      .addScaledVector(up, -32 * s.scale);
+    if (
+      elapsed > 0.8 &&
+      s.time >= s.steamHitAt &&
+      offset.length() < 30 * s.scale
+    ) {
+      s.steamHitAt = s.time + 0.8;
+      offset.y = 0;
+      if (offset.lengthSq() < 0.01) offset.set(1, 0, 0);
+      offset.normalize().multiplyScalar(15);
+      offset.y = 7;
+      api.player.applyImpulse(offset);
+    }
+  }
+
+  function damage(amount, source = "blade") {
     if (!boss || boss.hp <= 0) return;
     boss.hp = Math.max(0, boss.hp - amount);
     boss.lastHit = boss.time;
+    boss.root.userData.hits = 4 - boss.hp;
+    if (source === "blade") {
+      addCut();
+      api.audio?.burst?.({
+        freq: 2200,
+        gain: 0.22,
+        dur: 0.15,
+        type: "bandpass",
+      });
+    }
     roar(true);
     if (!boss.hp) {
       releaseAnchors();
@@ -528,12 +812,7 @@ export function activate(api) {
       for (const mesh of boss.colliders) world.raw?.collision?.removeMesh(mesh);
       boss.attack = null;
       api.ui.showBanner("Титан повержен!", "Затылок уничтожен", 5);
-    } else
-      api.ui.showBanner(
-        "Попадание по титану",
-        `Осталось ударов: ${boss.hp}`,
-        2,
-      );
+    }
   }
 
   // Sample a swept blade in world space, then test in the nape's unit sphere.
@@ -598,6 +877,328 @@ export function activate(api) {
     }
   }
 
+  const buildings = new Set(),
+    debris = [];
+  let crushBudget = 2;
+
+  function area(poly) {
+    let sum = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i],
+        b = poly[(i + 1) % poly.length];
+      sum += a[0] * b[1] - b[0] * a[1];
+    }
+    return Math.abs(sum) * 0.5;
+  }
+
+  function footprint(spec) {
+    const outer = spec.outer.map((p) => new T.Vector2(...p));
+    const holes = (spec.holes || []).map((r) =>
+      r.map((p) => new T.Vector2(...p)),
+    );
+    const faces = T.ShapeUtils.triangulateShape(outer, holes);
+    const points = [...outer, ...holes.flat()];
+    return faces.map((face) => face.map((i) => [points[i].x, points[i].y]));
+  }
+
+  function clipHalf(poly, a, b, inside) {
+    const result = [];
+    const side = (p) =>
+      (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i],
+        q = poly[(i + 1) % poly.length],
+        sp = side(p),
+        sq = side(q);
+      const pin = inside ? sp >= -1e-8 : sp <= 1e-8,
+        qin = inside ? sq >= -1e-8 : sq <= 1e-8;
+      if (pin) result.push(p);
+      if (pin !== qin) {
+        const t = sp / (sp - sq);
+        result.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+      }
+    }
+    return result;
+  }
+
+  function subtract(poly, cutter) {
+    let rest = poly;
+    const kept = [];
+    for (let i = 0; i < cutter.length && rest.length >= 3; i++) {
+      const a = cutter[i],
+        b = cutter[(i + 1) % cutter.length];
+      const outside = clipHalf(rest, a, b, false);
+      if (outside.length >= 3 && area(outside) > 0.001) kept.push(outside);
+      rest = clipHalf(rest, a, b, true);
+    }
+    return {
+      kept,
+      removed: rest.length >= 3 && area(rest) > 0.001 ? [rest] : [],
+    };
+  }
+
+  function removeRemnant(record, final = false) {
+    if (record.mesh) {
+      world?.raw?.collision?.removeMesh(record.mesh);
+      record.mesh.removeFromParent();
+      record.mesh.geometry.dispose();
+      record.mesh = null;
+    }
+    if (final) {
+      record.material?.dispose();
+      buildings.delete(record);
+    }
+  }
+
+  function rebuildRemnant(record) {
+    removeRemnant(record);
+    const positions = [],
+      normals = [];
+    for (const poly of record.parts) {
+      const shape = new T.Shape(poly.map(([x, z]) => new T.Vector2(x, -z)));
+      const geo = new T.ExtrudeGeometry(shape, {
+        depth: record.spec.top - record.spec.base,
+        bevelEnabled: false,
+        steps: 1,
+      });
+      geo.rotateX(-Math.PI / 2);
+      geo.translate(0, record.spec.base, 0);
+      positions.push(...geo.attributes.position.array);
+      normals.push(...geo.attributes.normal.array);
+      geo.dispose();
+    }
+    const geometry = new T.BufferGeometry();
+    geometry.setAttribute(
+      "position",
+      new T.Float32BufferAttribute(positions, 3),
+    );
+    geometry.setAttribute("normal", new T.Float32BufferAttribute(normals, 3));
+    geometry.computeBoundingSphere();
+    record.material ||= new T.MeshLambertMaterial({
+      color: record.spec.color ?? 0x99918a,
+    });
+    const mesh = new T.Mesh(geometry, record.material);
+    mesh.name = "titan-building-remnant";
+    mesh.userData = {
+      identity: true,
+      originalArea: record.originalArea,
+      remainingArea: record.parts.reduce((sum, p) => sum + area(p), 0),
+    };
+    world.group.add(mesh);
+    mesh.updateMatrixWorld(true);
+    world.raw?.collision?.addMesh(mesh);
+    record.mesh = mesh;
+  }
+
+  function rubble(parts, spec, cx, cz) {
+    if (!parts.length) return;
+    const chunks = [];
+    for (const poly of parts) {
+      const count = Math.min(32, Math.max(3, Math.ceil(area(poly) / 5)));
+      const cxp = poly.reduce((n, p) => n + p[0], 0) / poly.length,
+        czp = poly.reduce((n, p) => n + p[1], 0) / poly.length;
+      for (let i = 0; i < count && chunks.length < 240; i++) {
+        const edge = poly[i % poly.length];
+        const mix = Math.random();
+        const x = T.MathUtils.lerp(cxp, edge[0], mix),
+          z = T.MathUtils.lerp(czp, edge[1], mix);
+        const angle = Math.atan2(z - cz, x - cx) + (Math.random() - 0.5);
+        const speed = 4 + Math.random() * 12;
+        chunks.push({
+          position: new T.Vector3(
+            x,
+            T.MathUtils.lerp(spec.base, spec.top, Math.random()),
+            z,
+          ),
+          velocity: new T.Vector3(
+            Math.cos(angle) * speed,
+            4 + Math.random() * 10,
+            Math.sin(angle) * speed,
+          ),
+          size: new T.Vector3(
+            1 + Math.random() * 3,
+            0.4 + Math.random() * 1.5,
+            1 + Math.random() * 3,
+          ),
+          spin: Math.random() * 3,
+          angle: Math.random() * 6,
+          settled: false,
+        });
+      }
+    }
+    if (!chunks.length) return;
+    const geometry = new T.BoxGeometry(1, 1, 1),
+      material = new T.MeshLambertMaterial({ color: spec.color ?? 0x90867b });
+    const mesh = new T.InstancedMesh(geometry, material, chunks.length);
+    mesh.name = "titan-building-rubble";
+    mesh.frustumCulled = false;
+    const dustGeo = new T.SphereGeometry(1, 8, 6),
+      dustMat = new T.MeshBasicMaterial({
+        color: 0xb8ab94,
+        transparent: true,
+        opacity: 0.25,
+        depthWrite: false,
+      });
+    const dust = new T.Mesh(dustGeo, dustMat);
+    dust.position.set(cx, spec.base + 2, cz);
+    dust.scale.set(3, 2, 3);
+    world.group.add(mesh, dust);
+    const effect = {
+      mesh,
+      chunks,
+      dust,
+      time: 0,
+      dispose() {
+        mesh.removeFromParent();
+        dust.removeFromParent();
+        mesh.dispose();
+        geometry.dispose();
+        material.dispose();
+        dustGeo.dispose();
+        dustMat.dispose();
+      },
+    };
+    debris.push(effect);
+    if (debris.length > 24) debris.shift().dispose();
+    updateDebris(0);
+  }
+
+  function updateDebris(dt) {
+    const dummy = new T.Object3D();
+    for (const effect of debris) {
+      effect.time += dt;
+      effect.chunks.forEach((f, i) => {
+        if (!f.settled) {
+          f.velocity.y -= 9.81 * dt;
+          f.position.addScaledVector(f.velocity, dt);
+          f.angle += f.spin * dt;
+          const floor =
+            world.heightAt(f.position.x, f.position.z) + f.size.y / 2;
+          if (f.position.y <= floor) {
+            f.position.y = floor;
+            f.velocity.set(0, 0, 0);
+            f.settled = true;
+          }
+        }
+        dummy.position.copy(f.position);
+        dummy.scale.copy(f.size);
+        dummy.rotation.set(f.angle * 0.3, f.angle, 0);
+        dummy.updateMatrix();
+        effect.mesh.setMatrixAt(i, dummy.matrix);
+      });
+      effect.mesh.instanceMatrix.needsUpdate = true;
+      effect.dust.visible = effect.time < 4;
+      effect.dust.scale.set(
+        3 + effect.time * 4,
+        2 + effect.time * 2,
+        3 + effect.time * 4,
+      );
+      effect.dust.material.opacity = Math.max(0, 0.3 - effect.time * 0.075);
+    }
+  }
+
+  function damageBuilding(record, cx, cz, radius) {
+    const b = record.bounds;
+    if (
+      b &&
+      (b.minX > cx + radius ||
+        b.maxX < cx - radius ||
+        b.minZ > cz + radius ||
+        b.maxZ < cz - radius)
+    )
+      return false;
+    const cutter = Array.from({ length: 12 }, (_, i) => [
+      cx + Math.cos((i * Math.PI) / 6) * radius,
+      cz + Math.sin((i * Math.PI) / 6) * radius,
+    ]);
+    const next = [],
+      broken = [];
+    for (const part of record.parts) {
+      const result = subtract(part, cutter);
+      next.push(...result.kept);
+      broken.push(...result.removed);
+    }
+    const removedArea = broken.reduce((sum, p) => sum + area(p), 0);
+    if (removedArea < 0.01) return false;
+    const remaining = next.reduce((sum, p) => sum + area(p), 0);
+    if (remaining <= record.originalArea * 0.5) {
+      rubble(record.parts, record.spec, cx, cz);
+      removeRemnant(record, true);
+    } else {
+      record.parts = next;
+      rebuildRemnant(record);
+      rubble(broken, record.spec, cx, cz);
+    }
+    api.audio?.burst?.({ freq: 110, gain: 0.3, dur: 0.65, type: "lowpass" });
+    return true;
+  }
+
+  function crush(s, forward) {
+    if (!world.removeBuildingsInRadius || crushBudget <= 0) return;
+    if (s.root.position.distanceTo(s.lastCrush) < 2 * s.scale) return;
+    crushBudget--;
+    s.lastCrush.copy(s.root.position);
+    const point = s.root.position.clone().addScaledVector(forward, 4 * s.scale);
+    const radius = 10 * s.scale * s.width;
+    let removed = world.removeBuildingsInRadius(point.x, point.z, radius);
+    // The host tests only building vertices/centroids. Long walls can miss a
+    // small query, so probe the nearby block when a ray detects such a wall.
+    if (!removed?.specs?.length && world.raw?.collision?.raycast) {
+      const origin = point.clone();
+      origin.y += 10 * s.scale;
+      const hit = withoutTitan(() =>
+        world.raw.collision.raycast(origin, forward, radius),
+      );
+      if (hit && !hit.object?.userData?.remainingArea)
+        removed = world.removeBuildingsInRadius(
+          point.x,
+          point.z,
+          Math.max(70, radius * 3),
+        );
+    }
+    const newRecords = [];
+    for (const spec of removed?.specs || []) {
+      const parts = footprint(spec);
+      const record = {
+        spec,
+        parts,
+        originalArea: parts.reduce((sum, p) => sum + area(p), 0),
+        mesh: null,
+        material: null,
+        bounds: {
+          minX: Math.min(...spec.outer.map((p) => p[0])),
+          maxX: Math.max(...spec.outer.map((p) => p[0])),
+          minZ: Math.min(...spec.outer.map((p) => p[1])),
+          maxZ: Math.max(...spec.outer.map((p) => p[1])),
+        },
+      };
+      if (!record.originalArea || spec.top <= spec.base) continue;
+      buildings.add(record);
+      newRecords.push(record);
+    }
+    // Removed materials belong to Skystreet's cache; only dispose geometries.
+    const geometries = new Set();
+    removed?.mesh?.traverse((o) => {
+      if (o.geometry) geometries.add(o.geometry);
+    });
+    for (const geometry of geometries) geometry.dispose();
+    for (const record of [...buildings]) {
+      const center = record.spec.base;
+      const overlapsHeight =
+        center <= s.root.position.y + s.height &&
+        record.spec.top >= s.root.position.y;
+      const changed =
+        overlapsHeight && damageBuilding(record, point.x, point.z, radius);
+      if (!changed && newRecords.includes(record)) rebuildRemnant(record);
+    }
+  }
+
+  function clearBuildings() {
+    for (const record of [...buildings]) removeRemnant(record, true);
+    for (const effect of debris) effect.dispose();
+    debris.length = 0;
+  }
+
   function locomotion(dt) {
     const s = boss,
       relative = api.player.position.clone().sub(s.root.position);
@@ -615,8 +1216,11 @@ export function activate(api) {
       Math.cos(s.root.rotation.y),
     );
     let speed =
-      distance > 20 && Math.abs(delta) < 0.8
-        ? Math.min(4.5, (distance - 20) * 0.35)
+      distance > 20 * s.scale && Math.abs(delta) < 0.8
+        ? Math.min(
+            4.5 * s.type.speed * Math.sqrt(s.scale),
+            (distance - 20 * s.scale) * 0.35,
+          )
         : 0;
     if (s.attack) speed *= 0.25;
     const candidate = s.root.position
@@ -625,10 +1229,10 @@ export function activate(api) {
     const bounds = world.bounds;
     if (
       bounds &&
-      (candidate.x < bounds.minX + 16 ||
-        candidate.x > bounds.maxX - 16 ||
-        candidate.z < bounds.minZ + 16 ||
-        candidate.z > bounds.maxZ - 16)
+      (candidate.x < bounds.minX + 16 * s.scale ||
+        candidate.x > bounds.maxX - 16 * s.scale ||
+        candidate.z < bounds.minZ + 16 * s.scale ||
+        candidate.z > bounds.maxZ - 16 * s.scale)
     )
       speed = 0;
     const ground = world.heightAt(candidate.x, candidate.z);
@@ -639,7 +1243,11 @@ export function activate(api) {
     )
       speed = 0;
     // Do not walk into city buildings and pin the player against them.
-    if (speed && world.raw?.collision?.raycast) {
+    if (
+      speed &&
+      !world.removeBuildingsInRadius &&
+      world.raw?.collision?.raycast
+    ) {
       const blocked = withoutTitan(() =>
         [5, 25, 43].some((height) => {
           const origin = s.root.position.clone();
@@ -653,10 +1261,11 @@ export function activate(api) {
       );
       if (blocked) speed = 0;
     }
+    if (speed) crush(s, forward);
     s.root.position.addScaledVector(forward, speed * dt);
     s.root.position.y = world.heightAt(s.root.position.x, s.root.position.z);
     s.walking = T.MathUtils.damp(s.walking, speed / 4.5, 5, dt);
-    s.stride += (speed * dt) / 4;
+    s.stride += (speed * dt) / (4 * s.scale);
     for (const leg of s.legs) {
       const phase = s.stride + (leg.side < 0 ? 0 : Math.PI);
       leg.hip.rotation.x = Math.sin(phase) * 0.28 * s.walking;
@@ -666,7 +1275,7 @@ export function activate(api) {
       const bottom = leg.foot.localToWorld(new T.Vector3(0, -1, 0));
       const lift = Math.max(0, Math.cos(phase)) * 0.8 * s.walking;
       leg.hip.position.y += clamp(
-        world.heightAt(bottom.x, bottom.z) + lift - bottom.y,
+        (world.heightAt(bottom.x, bottom.z) + lift - bottom.y) / s.scale,
         -3,
         3,
       );
@@ -682,7 +1291,7 @@ export function activate(api) {
     const scan = Math.sin(s.time * 0.8) * (distance > 100 ? 0.35 : 0.08);
     s.head.rotation.y = T.MathUtils.damp(s.head.rotation.y, yaw + scan, 4, dt);
     const pitch = -clamp(
-      Math.atan2(relative.y - 49, Math.max(10, distance)),
+      Math.atan2(relative.y - 49 * s.scale, Math.max(10, distance)),
       -0.3,
       0.45,
     );
@@ -707,7 +1316,7 @@ export function activate(api) {
     if (
       !s.attack &&
       s.time >= s.nextAttack &&
-      player.distanceTo(s.root.position) < 70
+      player.distanceTo(s.root.position) < 70 * s.scale
     ) {
       const index = s.attackSide++ % 2,
         arm = s.arms[index];
@@ -766,7 +1375,12 @@ export function activate(api) {
       true,
       v(),
     );
-    if (t >= 0.7 && t <= 1.45 && !a.hit && nearest.distanceTo(player) < 5) {
+    if (
+      t >= 0.7 &&
+      t <= 1.45 &&
+      !a.hit &&
+      nearest.distanceTo(player) < 5 * s.scale
+    ) {
       a.hit = true;
       const impulse = player.clone().sub(s.root.position);
       impulse.y = 0;
@@ -789,18 +1403,33 @@ export function activate(api) {
   }
 
   function himars(event) {
-    if (!boss || boss.hp <= 0) return;
     const { x, y, z, radius } = event;
     if (![x, y, z, radius].every(Number.isFinite) || radius <= 0) return;
-    // Distance to the vertical body, so a ground strike beside the feet hurts too.
-    const closest = boss.root.position.clone();
-    closest.y = clamp(y, closest.y, closest.y + 55);
-    if (closest.distanceTo(new T.Vector3(x, y, z)) <= radius + 7) damage(2);
+    for (const record of [...buildings])
+      damageBuilding(record, x, z, radius + 15);
+    for (const titan of titans) {
+      if (titan.hp <= 0) continue;
+      const closest = titan.root.position.clone();
+      closest.y = clamp(y, closest.y, closest.y + titan.height);
+      if (
+        closest.distanceTo(new T.Vector3(x, y, z)) <=
+        radius + 7 * titan.scale
+      ) {
+        boss = titan;
+        damage(2, "himars");
+      }
+    }
   }
 
   function unload() {
     world?.group.removeEventListener("seaz-himars-impact", himars);
-    clear();
+    for (const titan of [...titans]) {
+      boss = titan;
+      clear();
+    }
+    stopSounds();
+    clearBuildings();
+    sphereHistory = new WeakMap();
     collisionPatch?.();
     collisionPatch = null;
     world = null;
@@ -821,40 +1450,44 @@ export function activate(api) {
     run: spawn,
   });
   api.onUpdate((dt) => {
-    if (!boss || !world || !Number.isFinite(dt) || dt <= 0) return;
+    if (!world || !Number.isFinite(dt) || dt <= 0) return;
     dt = Math.min(dt, 0.1);
-    const s = boss;
-    s.time += dt;
-    if (s.hp <= 0) {
-      s.death += dt;
-      s.root.rotation.x = (-Math.min(1, s.death / 3) * Math.PI) / 2;
-      const fade = clamp(1 - (s.death - 5) / 5, 0, 1);
-      s.root.traverse((o) => {
-        if (o.material) o.material.opacity = fade;
-      });
-      s.root.updateMatrixWorld(true);
-      if (s.death > 10) clear();
-      return;
-    }
-    captureAnchors();
-    // Small animation steps prevent a moving palm/leg from crossing the player
-    // between collision checks, even when the render rate drops.
+    crushBudget = 2;
+    updateDebris(dt);
     const steps = Math.ceil(dt / (1 / 90));
-    s.time -= dt;
-    for (let i = 0; i < steps; i++) {
-      s.time += dt / steps;
-      locomotion(dt / steps);
-      attack();
-      refreshSolids();
-      pushPlayer();
-      moveAnchors();
+    for (let step = 0; step < steps; step++) {
+      for (const titan of [...titans]) {
+        boss = titan;
+        const s = titan;
+        s.time += dt / steps;
+        if (s.hp <= 0) {
+          s.death += dt / steps;
+          s.root.rotation.x = (-Math.min(1, s.death / 3) * Math.PI) / 2;
+          const fade = clamp(1 - (s.death - 5) / 5, 0, 1);
+          s.root.traverse((o) => {
+            if (o.material) o.material.opacity = fade;
+          });
+          s.root.updateMatrixWorld(true);
+          if (s.death > 10) clear();
+          continue;
+        }
+        captureAnchors();
+        locomotion(dt / steps);
+        attack();
+        steam(dt / steps);
+        refreshSolids();
+        moveAnchors();
+      }
+      if (titans.some((t) => t.hp > 0)) pushPlayer();
     }
-    blades(dt);
-    if (s.hp <= 0) return;
-    s.wound.color.setHex(s.time - s.lastHit < 0.2 ? 0xffffff : 0xe53e32);
-    if (s.time >= s.roarAt) {
-      roar();
-      s.roarAt = s.time + 7 + Math.random() * 4;
+    for (const titan of titans) {
+      boss = titan;
+      if (titan.hp <= 0) continue;
+      blades(dt);
+      if (titan.time >= titan.roarAt) {
+        roar();
+        titan.roarAt = titan.time + 7 + Math.random() * 4;
+      }
     }
   });
 }

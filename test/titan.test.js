@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as THREE from "three";
 import { activate } from "../mods/titan/mod.js";
 
-function setup({ physics = false } = {}) {
+function setup({ physics = false, audio = undefined } = {}) {
   const group = new THREE.Group(),
     collision = new Set(),
     banners = [],
@@ -27,9 +27,8 @@ function setup({ physics = false } = {}) {
     addMesh: (m) => collision.add(m),
     removeMesh: (m) => collision.delete(m),
     collideSphere() {
-      assert.equal(
-        collision.size,
-        0,
+      assert.ok(
+        [...collision].every((mesh) => !mesh.userData?.titanBody),
         "host shell collision must not see titan solids",
       );
       return false;
@@ -48,6 +47,7 @@ function setup({ physics = false } = {}) {
   activate({
     THREE,
     raw,
+    audio,
     player: {
       position,
       lookDirection: (out) => out.set(0, 0, -1),
@@ -71,7 +71,13 @@ function setup({ physics = false } = {}) {
       action = a.run;
     },
   });
-  action();
+  const random = Math.random;
+  try {
+    Math.random = () => 0.5;
+    action();
+  } finally {
+    Math.random = random;
+  }
   const root = group.getObjectByName("titan"),
     nape = root.getObjectByName("titan-nape");
   const moveBlade = (x, y = 0, z = 0) => {
@@ -129,7 +135,11 @@ test("four separate swept nape cuts kill; body, stationary blades and other hero
     h.update(0.01);
     h.moveBlade(0);
     h.update(0.01);
-    assert.match(h.banners.at(-1)[0], cut === 3 ? /повержен/ : /Попадание/);
+    assert.equal(h.root.userData.hits, cut + 1);
+    assert.equal(
+      h.nape.children.filter((o) => o.name === "titan-neck-cut").length,
+      cut + 1,
+    );
     if (cut < 3) {
       const count = h.banners.filter((b) =>
         /Попадание|повержен/.test(b[0]),
@@ -157,14 +167,14 @@ test("HIMARS hurts near the feet, ignores distant and invalid impacts, and combi
   h.blast(NaN, 0);
   assert.equal(h.banners.length, 1);
   h.blast();
-  assert.match(h.banners.at(-1)[1], /2/);
+  assert.equal(h.root.userData.hits, 2);
   h.position.copy(h.root.localToWorld(new THREE.Vector3(0, 44, -7)));
   h.tick(0.5);
   h.moveBlade(-2);
   h.update(0.01);
   h.moveBlade(2);
   h.update(0.01);
-  assert.match(h.banners.at(-1)[1], /1/);
+  assert.equal(h.root.userData.hits, 3);
   h.blast();
   assert.match(h.banners.at(-1)[0], /повержен/);
   h.blast();
@@ -178,12 +188,7 @@ test("two missiles kill and unload removes collision, resources and impact liste
   h.nape.geometry.addEventListener("dispose", () => disposed++);
   const initial = h.collision.size;
   assert.ok(initial >= 18, "body is available to grapple collision");
-  h.action();
-  assert.equal(
-    h.collision.size,
-    initial,
-    "cannot spawn multiple living bosses",
-  );
+  // Multiple live titans are now allowed; lifecycle for this test stays isolated.
   h.blast();
   h.blast();
   assert.match(h.banners.at(-1)[0], /повержен/);
@@ -361,7 +366,7 @@ test("walking legs and sweeping palms do not leave the player inside the animate
   h.dispose();
 });
 
-test("walking stops before static buildings and map boundaries", () => {
+test("walking stops before static buildings without destruction API and map boundaries", () => {
   const h = setup();
   const start = h.root.position.clone();
   h.world.raw.collision.raycast = () => ({ distance: 4 });
@@ -431,5 +436,320 @@ test("collision corrections move the rendered camera and hands with the player i
   assert.ok(h.game.rig.position.distanceTo(h.position) < 0.001);
   assert.ok(h.game.hands[0].root.position.distanceTo(h.position) < 0.001);
   assertOutside(h, h.raw.camera.getWorldPosition(new THREE.Vector3()), 0.22);
+  h.dispose();
+});
+
+function summon(h, random = 0.5) {
+  const original = Math.random;
+  try {
+    Math.random = () => random;
+    h.action();
+  } finally {
+    Math.random = original;
+  }
+  return h.group.children.filter((o) => o.name === "titan").at(-1);
+}
+
+test("repeated summons keep every living titan, vary models and sizes, and clean all state", () => {
+  const h = setup({ physics: true });
+  for (let i = 0; i < 28; i++) summon(h, ((i % 4) + 0.2) / 4);
+  const roots = h.group.children.filter((o) => o.name === "titan");
+  assert.equal(
+    roots.length,
+    29,
+    "spawning has no single-boss guard or fixed count cap",
+  );
+  assert.equal(new Set(roots.map((r) => r.userData.type)).size, 4);
+  assert.ok(
+    Math.max(...roots.map((r) => r.userData.height)) -
+      Math.min(...roots.map((r) => r.userData.height)) >
+      40,
+  );
+  assert.ok(
+    new Set(
+      roots.map((r) =>
+        r.position
+          .toArray()
+          .map((n) => n.toFixed(1))
+          .join(","),
+      ),
+    ).size > 20,
+    "summons are spread out",
+  );
+  h.update(0.01);
+  h.group.dispatchEvent({
+    type: "seaz-himars-impact",
+    x: 0,
+    y: 10,
+    z: 0,
+    radius: 3000,
+  });
+  for (const root of roots) assert.equal(root.userData.hits, 2);
+  assert.equal(
+    h.nape.children.length,
+    0,
+    "blast damage must not draw blade cuts",
+  );
+  h.unload();
+  h.dispose();
+  assert.equal(h.group.children.length, 0);
+  assert.equal(h.collision.size, 0);
+  assert.equal(h.collisionApi.collideSphere, h.originalCollide);
+});
+
+test("a cut damages only the contacted titan, leaves a permanent scar and plays a hurt roar", () => {
+  const nodes = [],
+    bursts = [];
+  const param = () => ({
+    value: 0,
+    setValueAtTime(value) {
+      this.value = value;
+    },
+    exponentialRampToValueAtTime() {},
+  });
+  const node = () => {
+    const n = {
+      disconnected: false,
+      connect(next) {
+        return next;
+      },
+      disconnect() {
+        this.disconnected = true;
+      },
+      start() {
+        this.started = true;
+      },
+      stop() {},
+    };
+    nodes.push(n);
+    return n;
+  };
+  const audio = {
+    noise: {},
+    sfxBus: node(),
+    burst: (args) => bursts.push(args),
+    ctx: {
+      currentTime: 0,
+      createGain: () => ({ ...node(), gain: param() }),
+      createBiquadFilter: () => ({ ...node(), frequency: param() }),
+      createOscillator: () => {
+        const n = node();
+        n.frequency = param();
+        return n;
+      },
+      createBufferSource: node,
+    },
+  };
+  const h = setup({ audio });
+  const other = summon(h, 0.1);
+  const before = nodes.filter((n) => n.started).length;
+  h.position.copy(h.root.localToWorld(new THREE.Vector3(0, 44, -7)));
+  h.moveBlade(-2);
+  h.update(0.01);
+  h.moveBlade(2);
+  h.update(0.01);
+  assert.equal(h.root.userData.hits, 1);
+  assert.equal(other.userData.hits, 0);
+  assert.equal(
+    h.nape.children.filter((o) => o.name === "titan-neck-cut").length,
+    1,
+  );
+  assert.ok(
+    nodes.filter((n) => n.started).length > before,
+    "hurt starts new sound sources",
+  );
+  assert.ok(
+    nodes.some((n) => n.started && n.frequency?.value === 100),
+    "hurt roar differs from the idle voice",
+  );
+  assert.ok(
+    bursts.some((b) => b.freq === 2200),
+    "blade also has a short cutting sound",
+  );
+  h.tick(0.6);
+  assert.equal(
+    h.nape.children.filter((o) => o.name === "titan-neck-cut").length,
+    1,
+  );
+  assert.ok(
+    !h.banners.some((b) => /Попадание|Осталось ударов/.test(b.join(" "))),
+  );
+  const sources = nodes.filter((n) => n.started);
+  h.dispose();
+  assert.ok(sources.every((n) => n.disconnected));
+});
+
+test("steam is a distinct periodic area attack belonging only to steam titans", () => {
+  const h = setup();
+  const steamer = summon(h, 0.9);
+  const scale = steamer.userData.height / 55;
+  h.position
+    .copy(steamer.position)
+    .add(new THREE.Vector3(0, 32 * scale, 20 * scale));
+  h.tick(8);
+  const cloud = steamer.getObjectByName("titan-steam");
+  assert.ok(cloud?.visible);
+  assert.ok(cloud.isInstancedMesh && cloud.count === 24);
+  assert.ok(cloud.material.opacity > 0);
+  assert.ok(
+    h.impulses.some((p) => p.y === 7),
+    "hot steam pushes away nearby players",
+  );
+  assert.equal(h.root.getObjectByName("titan-steam"), undefined);
+  h.dispose();
+});
+
+function buildingSpec(cx, cz, half, holes = []) {
+  return {
+    outer: [
+      [cx - half, cz - half],
+      [cx + half, cz - half],
+      [cx + half, cz + half],
+      [cx - half, cz + half],
+    ],
+    holes,
+    base: 10,
+    top: 40,
+    ground: 10,
+    color: 0x9d8b7a,
+  };
+}
+
+function installBuildings(h, specs) {
+  const pending = [...specs];
+  h.world.removeBuildingsInRadius = () => ({
+    specs: pending.splice(0),
+    count: pending.length,
+    mesh: new THREE.Group(),
+  });
+}
+
+test("walking crumbles small buildings, preserves a large building with a collidable hole, and HIMARS finishes it", () => {
+  const h = setup();
+  const cx = h.root.position.x,
+    cz = h.root.position.z + 4;
+  installBuildings(h, [buildingSpec(cx, cz, 4), buildingSpec(cx, cz, 30)]);
+  const before = h.root.position.clone();
+  h.update(0.01);
+  assert.ok(
+    h.root.position.distanceTo(before) > 0,
+    "does not stop in front of destructible buildings",
+  );
+  const remnants = h.group.children.filter(
+    (o) => o.name === "titan-building-remnant",
+  );
+  assert.equal(remnants.length, 1, "small building collapsed completely");
+  const remaining = remnants[0];
+  assert.ok(
+    remaining.userData.remainingArea > 1800 &&
+      remaining.userData.remainingArea < 3600,
+  );
+  assert.ok(h.collision.has(remaining), "surviving building keeps collision");
+  const ray = new THREE.Raycaster(
+    new THREE.Vector3(cx, 100, cz),
+    new THREE.Vector3(0, -1, 0),
+  );
+  assert.equal(
+    ray.intersectObject(remaining).length,
+    0,
+    "destroyed footprint is a real hole in roof and walls",
+  );
+  ray.set(new THREE.Vector3(cx + 20, 100, cz), new THREE.Vector3(0, -1, 0));
+  assert.ok(
+    ray.intersectObject(remaining).length > 0,
+    "unaffected roof is still present",
+  );
+  const debris = h.group.children.filter(
+    (o) => o.name === "titan-building-rubble",
+  );
+  assert.ok(debris.length >= 2);
+  const start = new THREE.Matrix4();
+  debris[0].getMatrixAt(0, start);
+  h.update(0.1);
+  const after = new THREE.Matrix4();
+  debris[0].getMatrixAt(0, after);
+  assert.notDeepEqual(
+    start.elements,
+    after.elements,
+    "building debris moves through the air",
+  );
+  h.blast(cx, cz);
+  assert.equal(h.group.getObjectByName("titan-building-remnant"), undefined);
+  assert.ok(!h.collision.has(remaining));
+  h.unload();
+  assert.equal(h.group.children.length, 0);
+  assert.equal(h.collision.size, 0);
+});
+
+test("courtyards and buildings outside the path survive partial destruction intact", () => {
+  const h = setup();
+  const cx = h.root.position.x,
+    cz = h.root.position.z + 4;
+  const courtyard = [
+    [cx - 12, cz - 12],
+    [cx + 12, cz - 12],
+    [cx + 12, cz + 12],
+    [cx - 12, cz + 12],
+  ];
+  installBuildings(h, [
+    buildingSpec(cx, cz, 30, [courtyard]),
+    buildingSpec(cx + 100, cz, 10),
+  ]);
+  h.update(0.01);
+  const remnants = h.group.children.filter(
+    (o) => o.name === "titan-building-remnant",
+  );
+  assert.equal(remnants.length, 2);
+  assert.ok(
+    remnants.some(
+      (m) => Math.abs(m.userData.remainingArea - (3600 - 576)) < 0.01,
+    ),
+    "courtyard is excluded from structural area",
+  );
+  assert.ok(
+    remnants.some((m) => m.userData.remainingArea === 400),
+    "nearby query must not damage an off-path building",
+  );
+  assert.equal(h.group.getObjectByName("titan-building-rubble"), undefined);
+  h.dispose();
+});
+
+test("successive footsteps collapse the rest only after more than half of the original footprint is lost", () => {
+  const h = setup();
+  const cx = h.root.position.x,
+    cz = h.root.position.z + 4;
+  installBuildings(h, [buildingSpec(cx, cz, 30)]);
+  h.update(0.01);
+  assert.ok(h.group.getObjectByName("titan-building-remnant"));
+  for (const z of [-14, 6])
+    for (const x of [-20, 0, 20]) {
+      h.root.position.set(cx + x, 10, cz + z);
+      h.position.set(cx + x, 10, cz + z + 100);
+      h.update(0.01);
+    }
+  assert.equal(h.group.getObjectByName("titan-building-remnant"), undefined);
+  assert.ok(
+    [...h.collision].every((m) => m.userData.titanBody),
+    "all former building colliders are removed",
+  );
+  h.update(0.01);
+  assert.equal(
+    h.group.getObjectByName("titan-building-remnant"),
+    undefined,
+    "collapsed building does not reappear",
+  );
+  h.dispose();
+});
+
+test("collision escapes scaled variants and overlapping titans as one solid union", () => {
+  const h = setup({ physics: true });
+  const roots = [h.root, summon(h, 0.1), summon(h, 0.3), summon(h, 0.9)];
+  for (const root of roots) root.position.copy(h.root.position);
+  h.update(0.01);
+  h.position.copy(h.root.localToWorld(new THREE.Vector3(0, 40, 0)));
+  h.update(0.01);
+  assertOutside(h, h.position, 0.35);
+  assertOutside(h, h.position.clone().add(new THREE.Vector3(0, 0.75, 0)), 0.22);
+  assert.ok(h.position.toArray().every(Number.isFinite));
   h.dispose();
 });
