@@ -9,6 +9,250 @@ export function activate(api) {
   const clamp = T.MathUtils.clamp;
   const anchors = new Map();
 
+  // The host treats meshes as triangle shells and compares local BVH distances
+  // with world radii. It cannot safely resolve the inside of scaled, overlapping
+  // body parts. Keep those meshes for grapple rays, but resolve their solid union.
+  let collisionPatch = null;
+  let sphereHistory = new WeakMap();
+
+  function withoutTitan(fn) {
+    const collision = world?.raw?.collision;
+    const hidden = [];
+    if (collision?.meshes && boss)
+      for (const mesh of boss.colliders) {
+        if (collision.meshes.delete(mesh)) hidden.push(mesh);
+      }
+    try {
+      return fn();
+    } finally {
+      for (const mesh of hidden) collision.meshes.add(mesh);
+    }
+  }
+
+  function refreshSolids() {
+    if (!boss) return;
+    boss.solids = boss.colliders.map((mesh) => {
+      const center = v(),
+        rotation = new T.Quaternion(),
+        size = v();
+      mesh.matrixWorld.decompose(center, rotation, size);
+      return { center, rotation, size, inverses: new Map() };
+    });
+  }
+
+  function solidInverse(shape, radius) {
+    if (!shape.inverses.has(radius)) {
+      // Slight extra clearance covers polygon edges and the player's head/body.
+      const size = shape.size.clone().addScalar(radius * 1.2 + 0.04);
+      shape.inverses.set(
+        radius,
+        new T.Matrix4().compose(shape.center, shape.rotation, size).invert(),
+      );
+    }
+    return shape.inverses.get(radius);
+  }
+
+  function interval(start, direction, inverse) {
+    const a = start.clone().applyMatrix4(inverse);
+    const d = direction
+      .clone()
+      .applyMatrix3(new T.Matrix3().setFromMatrix4(inverse));
+    const aa = d.lengthSq(),
+      b = a.dot(d),
+      c = a.lengthSq() - 1;
+    const discriminant = b * b - aa * c;
+    if (aa < 1e-12 || discriminant < 0) return null;
+    const root = Math.sqrt(discriminant);
+    return [(-b - root) / aa, (-b + root) / aa];
+  }
+
+  function resolveTitan(center, radius, onContact, previous = null) {
+    if (!boss || boss.hp <= 0) return false;
+    const bodyCenter = boss.root.position.clone().addScaledVector(up, 28);
+    const nearest = previous
+      ? new T.Line3(previous, center).closestPointToPoint(bodyCenter, true, v())
+      : center;
+    if (nearest.distanceToSquared(bodyCenter) > (55 + radius) ** 2)
+      return false;
+    const shapes = boss.solids.map((shape) => solidInverse(shape, radius));
+    const start = center.clone();
+    let hit = false;
+    // Sweep from the last physics sample: a fast blade run must slide along the
+    // titan, rather than tunnel through a thin limb between frames.
+    if (previous && previous.distanceToSquared(center) < 10000) {
+      const travel = center.clone().sub(previous),
+        distance = travel.length();
+      if (
+        distance > 0.001 &&
+        !shapes.some(
+          (inv) => previous.clone().applyMatrix4(inv).lengthSq() < 0.999,
+        )
+      ) {
+        const direction = travel.clone().divideScalar(distance);
+        let first = distance,
+          entry = null;
+        for (const inverse of shapes) {
+          const range = interval(previous, direction, inverse);
+          if (range && range[0] >= 0 && range[0] < first && range[1] > 0) {
+            first = range[0];
+            entry = inverse;
+          }
+        }
+        if (entry) {
+          const contact = previous
+            .clone()
+            .addScaledVector(direction, Math.max(0, first - 0.002));
+          const local = contact.clone().applyMatrix4(entry);
+          const normal = local
+            .applyMatrix3(
+              new T.Matrix3().getNormalMatrix(
+                new T.Matrix4().copy(entry).invert(),
+              ),
+            )
+            .normalize();
+          const remaining = center.clone().sub(contact);
+          remaining.addScaledVector(
+            normal,
+            -Math.min(0, remaining.dot(normal)),
+          );
+          center.copy(contact).add(remaining);
+          onContact?.(normal);
+          hit = true;
+        }
+      }
+    }
+    const containing = shapes.filter(
+      (inv) => center.clone().applyMatrix4(inv).lengthSq() < 1,
+    );
+    if (containing.length) {
+      // Find an exit from the UNION. Sequentially pushing out of intersecting
+      // shells traps the player between the chest, neck and shoulders.
+      const directions = [
+        v().set(1, 0, 0),
+        v().set(-1, 0, 0),
+        v().set(0, 1, 0),
+        v().set(0, -1, 0),
+        v().set(0, 0, 1),
+        v().set(0, 0, -1),
+      ];
+      for (const inv of containing) {
+        const local = center.clone().applyMatrix4(inv);
+        if (local.lengthSq() > 1e-8)
+          directions.push(
+            local
+              .applyMatrix3(
+                new T.Matrix3().getNormalMatrix(
+                  new T.Matrix4().copy(inv).invert(),
+                ),
+              )
+              .normalize(),
+          );
+      }
+      if (previous && previous.distanceToSquared(center) > 1e-6)
+        directions.push(previous.clone().sub(center).normalize());
+      let best = Infinity,
+        outward = null;
+      for (const direction of directions) {
+        const ranges = shapes
+          .map((inv) => interval(center, direction, inv))
+          .filter(Boolean)
+          .filter((r) => r[1] >= 0)
+          .sort((a, b) => a[0] - b[0]);
+        let exit = 0;
+        for (const range of ranges) {
+          if (range[0] > exit + 0.002) break;
+          exit = Math.max(exit, range[1]);
+        }
+        const candidate = center
+          .clone()
+          .addScaledVector(direction, exit + 0.003);
+        const terrain = world.heightAt(candidate.x, candidate.z);
+        if (candidate.y - radius < terrain - 0.01) continue;
+        if (exit < best) {
+          best = exit;
+          outward = direction;
+        }
+      }
+      // Upward always escapes the body; retain it as a fallback for broken or
+      // unloaded terrain samples instead of producing an infinite correction.
+      if (!outward) {
+        outward = up;
+        best = Math.max(0, boss.root.position.y + 57 + radius - center.y);
+      }
+      center.addScaledVector(outward, best + 0.003);
+      onContact?.(outward);
+      hit = true;
+    }
+    return hit || center.distanceToSquared(start) > 1e-10;
+  }
+
+  function installCollision() {
+    const collision = world?.raw?.collision;
+    if (!collision?.collideSphere || !collision.meshes) return;
+    const original = collision.collideSphere;
+    const wrapped = function (center, radius, onContact) {
+      // Vehicles reuse one temporary vector for several different hull spheres.
+      // Only the player's persistent body position has a continuous trajectory.
+      const previous =
+        center === api.raw.sim?.player?.pos ? sphereHistory.get(center) : null;
+      const engineHit = withoutTitan(() =>
+        original.call(this, center, radius, onContact),
+      );
+      const titanHit = resolveTitan(center, radius, onContact, previous);
+      // Recheck static geometry after the titan correction (e.g. nearby walls).
+      if (titanHit)
+        withoutTitan(() => original.call(this, center, radius, onContact));
+      sphereHistory.set(center, center.clone());
+      return engineHit || titanHit;
+    };
+    collision.collideSphere = wrapped;
+    collisionPatch = () => {
+      if (collision.collideSphere === wrapped)
+        collision.collideSphere = original;
+    };
+  }
+
+  function pushPlayer() {
+    const player = api.raw.sim?.player;
+    if (!player) return;
+    const before = player.pos.clone(),
+      cfg = api.raw.CFG || {};
+    const contact = (normal) => {
+      const speed = player.vel.dot(normal);
+      if (speed < 0) player.vel.addScaledVector(normal, -speed);
+    };
+    let headOffset = new T.Vector3(0, cfg.eyeAboveCenter ?? 0.75, 0);
+    if (api.raw.camera?.getWorldPosition) {
+      const tracked = api.raw.camera.getWorldPosition(v()).sub(before);
+      if (tracked.length() < 3) headOffset = tracked;
+    }
+    const offsets = [
+      [v(), cfg.bodyR ?? 0.35],
+      [new T.Vector3(0, -(cfg.feetOffset ?? 0.6), 0), cfg.feetR ?? 0.3],
+      [headOffset, 0.22],
+    ];
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      for (const [offset, radius] of offsets) {
+        const center = player.pos.clone().add(offset);
+        if (resolveTitan(center, radius, contact)) {
+          player.pos.copy(center).sub(offset);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    const delta = player.pos.clone().sub(before);
+    if (delta.lengthSq() > 0.000001) sphereHistory = new WeakMap();
+    sphereHistory.set(player.pos, player.pos.clone());
+    // Mods update after placeRig/updateHands; keep this frame's view and blades
+    // aligned with the corrected body instead of showing the inside for a frame.
+    api.raw.game?.rig?.position.add(delta);
+    api.raw.game?.rig?.updateMatrixWorld(true);
+    for (const hand of api.raw.game?.hands || [])
+      hand.root.position?.add(delta);
+  }
+
   function releaseAnchors() {
     for (const hook of anchors.keys()) hook.release();
     anchors.clear();
@@ -99,6 +343,7 @@ export function activate(api) {
   }
 
   function clear() {
+    sphereHistory = new WeakMap();
     stopSounds();
     releaseAnchors();
     if (!boss) return;
@@ -143,37 +388,48 @@ export function activate(api) {
     }
     const ellipsoid = (p, m, pos, size, c = true) =>
       part(p, sphere, m, pos, size, c);
+    const legs = [];
     for (const side of [-1, 1]) {
-      ellipsoid(root, skin, [side * 3.3, 5.5, 0], [2.4, 5.5, 2.4]);
-      ellipsoid(root, muscle, [side * 3, 16, 0], [3, 6, 3]);
-      ellipsoid(root, skin, [side * 3.3, 1.4, 1.8], [2.5, 1.4, 4.5]);
+      const hip = new T.Group(),
+        knee = new T.Group();
+      hip.name = side < 0 ? "titan-left-leg" : "titan-right-leg";
+      hip.position.set(side * 3.3, 22, 0);
+      root.add(hip);
+      ellipsoid(hip, muscle, [0, -6, 0], [3, 6, 3]);
+      knee.position.y = -11;
+      hip.add(knee);
+      ellipsoid(knee, skin, [0, -5.5, 0], [2.4, 5.5, 2.4]);
+      const foot = ellipsoid(knee, skin, [0, -9.6, 1.8], [2.5, 1.4, 4.5]);
+      legs.push({ hip, knee, foot, side });
     }
     ellipsoid(root, skin, [0, 23, 0], [6.5, 5, 4]);
     ellipsoid(root, muscle, [0, 33, 0], [8, 10, 4.5]);
     for (const side of [-1, 1]) {
       ellipsoid(root, skin, [side * 3.6, 37, 2.2], [4.1, 4, 3.1]);
       for (let i = 0; i < 4; i++)
-        ellipsoid(
-          root,
-          skin,
-          [side * 1.9, 26 + i * 2.4, 3.9],
-          [1.8, 1.1, 0.9],
-          false,
-        );
+        ellipsoid(root, skin, [side * 1.9, 26 + i * 2.4, 3.9], [1.8, 1.1, 0.9]);
     }
     ellipsoid(root, skin, [0, 44, 0], [2.5, 4, 2.6]);
+    const headPartsStart = root.children.length;
     ellipsoid(root, skin, [0, 49.5, 0.2], [4, 5.5, 3.5]);
-    ellipsoid(root, dark, [0, 47.8, 3.25], [2.6, 1.3, 0.5], false);
+    ellipsoid(root, dark, [0, 47.8, 3.25], [2.6, 1.3, 0.5]);
     for (let i = -3; i <= 3; i++) {
       part(root, box, bone, [i * 0.65, 48.4, 3.68], [0.48, 0.65, 0.25], false);
       part(root, box, bone, [i * 0.65, 47.2, 3.68], [0.48, 0.55, 0.25], false);
     }
     for (const side of [-1, 1]) {
-      ellipsoid(root, dark, [side * 1.55, 50.8, 3], [1.2, 0.75, 0.65], false);
-      ellipsoid(root, eye, [side * 1.55, 50.8, 3.5], [0.62, 0.32, 0.22], false);
-      ellipsoid(root, dark, [side * 1.55, 50.8, 3.7], [0.14, 0.28, 0.1], false);
+      ellipsoid(root, dark, [side * 1.55, 50.8, 3], [1.2, 0.75, 0.65]);
+      ellipsoid(root, eye, [side * 1.55, 50.8, 3.5], [0.62, 0.32, 0.22]);
+      ellipsoid(root, dark, [side * 1.55, 50.8, 3.7], [0.14, 0.28, 0.1]);
     }
-    ellipsoid(root, skin, [0, 49.8, 3.45], [0.65, 1.35, 0.85], false);
+    ellipsoid(root, skin, [0, 49.8, 3.45], [0.65, 1.35, 0.85]);
+    const headParts = root.children.slice(headPartsStart);
+    const head = new T.Group();
+    head.name = "titan-head";
+    head.position.y = 46;
+    root.add(head);
+    root.updateMatrixWorld(true);
+    for (const mesh of headParts) head.attach(mesh);
     // Rear of the neck (-Z); the front and sides remain invulnerable.
     const nape = ellipsoid(
       root,
@@ -185,20 +441,28 @@ export function activate(api) {
     nape.name = "titan-nape";
     const arms = [];
     for (const side of [-1, 1]) {
-      const pivot = new T.Group();
+      const pivot = new T.Group(),
+        elbow = new T.Group();
+      pivot.name = side < 0 ? "titan-left-arm" : "titan-right-arm";
       pivot.position.set(side * 8, 39, 0);
       root.add(pivot);
       ellipsoid(pivot, skin, [0, -5, 0], [2.5, 6.5, 2.5]);
-      ellipsoid(pivot, muscle, [0, -14, 0], [2.1, 4.5, 2.2]);
-      const palm = ellipsoid(pivot, skin, [0, -19, 0], [2.9, 3, 1.5]);
+      elbow.position.y = -11;
+      pivot.add(elbow);
+      ellipsoid(elbow, muscle, [0, -3, 0], [2.1, 4.5, 2.2]);
+      const palm = ellipsoid(elbow, skin, [0, -8, 0], [2.9, 3, 1.5]);
+      palm.name = side < 0 ? "titan-left-palm" : "titan-right-palm";
       for (let i = 0; i < 4; i++)
-        ellipsoid(pivot, skin, [-1.9 + i * 1.25, -22, 0.3], [0.55, 2.5, 0.65]);
+        ellipsoid(elbow, skin, [-1.9 + i * 1.25, -11, 0.3], [0.55, 2.5, 0.65]);
       arms.push({
         pivot,
+        elbow,
         palm,
-        rest: new T.Quaternion(),
+        side,
         from: new T.Quaternion(),
         target: new T.Quaternion(),
+        windup: new T.Quaternion(),
+        follow: new T.Quaternion(),
         previous: null,
       });
     }
@@ -226,7 +490,13 @@ export function activate(api) {
       root,
       resources,
       colliders,
+      solids: [],
       arms,
+      legs,
+      head,
+      stride: 0,
+      walking: 0,
+      attackSide: 0,
       nape,
       wound,
       hp: 4,
@@ -238,6 +508,7 @@ export function activate(api) {
       roarAt: 6,
       death: 0,
     };
+    refreshSolids();
     roar();
     api.ui.showBanner(
       "Титан появился!",
@@ -327,12 +598,118 @@ export function activate(api) {
     }
   }
 
-  function attack(dt) {
+  function locomotion(dt) {
+    const s = boss,
+      relative = api.player.position.clone().sub(s.root.position);
+    const distance = Math.hypot(relative.x, relative.z);
+    const desiredYaw = Math.atan2(relative.x, relative.z);
+    const delta = Math.atan2(
+      Math.sin(desiredYaw - s.root.rotation.y),
+      Math.cos(desiredYaw - s.root.rotation.y),
+    );
+    // Freeze the torso during the committed swipe; the head can still track.
+    if (!s.attack) s.root.rotation.y += clamp(delta, -dt * 0.38, dt * 0.38);
+    const forward = new T.Vector3(
+      Math.sin(s.root.rotation.y),
+      0,
+      Math.cos(s.root.rotation.y),
+    );
+    let speed =
+      distance > 20 && Math.abs(delta) < 0.8
+        ? Math.min(4.5, (distance - 20) * 0.35)
+        : 0;
+    if (s.attack) speed *= 0.25;
+    const candidate = s.root.position
+      .clone()
+      .addScaledVector(forward, speed * dt);
+    const bounds = world.bounds;
+    if (
+      bounds &&
+      (candidate.x < bounds.minX + 16 ||
+        candidate.x > bounds.maxX - 16 ||
+        candidate.z < bounds.minZ + 16 ||
+        candidate.z > bounds.maxZ - 16)
+    )
+      speed = 0;
+    const ground = world.heightAt(candidate.x, candidate.z);
+    if (
+      !Number.isFinite(ground) ||
+      Math.abs(ground - world.heightAt(s.root.position.x, s.root.position.z)) >
+        1
+    )
+      speed = 0;
+    // Do not walk into city buildings and pin the player against them.
+    if (speed && world.raw?.collision?.raycast) {
+      const blocked = withoutTitan(() =>
+        [5, 25, 43].some((height) => {
+          const origin = s.root.position.clone();
+          origin.y += height;
+          return !!world.raw.collision.raycast(
+            origin,
+            forward,
+            12 + speed * dt,
+          );
+        }),
+      );
+      if (blocked) speed = 0;
+    }
+    s.root.position.addScaledVector(forward, speed * dt);
+    s.root.position.y = world.heightAt(s.root.position.x, s.root.position.z);
+    s.walking = T.MathUtils.damp(s.walking, speed / 4.5, 5, dt);
+    s.stride += (speed * dt) / 4;
+    for (const leg of s.legs) {
+      const phase = s.stride + (leg.side < 0 ? 0 : Math.PI);
+      leg.hip.rotation.x = Math.sin(phase) * 0.28 * s.walking;
+      leg.knee.rotation.x = Math.max(0, -Math.cos(phase)) * 0.45 * s.walking;
+      leg.hip.position.y = 22;
+      s.root.updateMatrixWorld(true);
+      const bottom = leg.foot.localToWorld(new T.Vector3(0, -1, 0));
+      const lift = Math.max(0, Math.cos(phase)) * 0.8 * s.walking;
+      leg.hip.position.y += clamp(
+        world.heightAt(bottom.x, bottom.z) + lift - bottom.y,
+        -3,
+        3,
+      );
+    }
+    const yaw = clamp(
+      Math.atan2(
+        Math.sin(desiredYaw - s.root.rotation.y),
+        Math.cos(desiredYaw - s.root.rotation.y),
+      ),
+      -0.85,
+      0.85,
+    );
+    const scan = Math.sin(s.time * 0.8) * (distance > 100 ? 0.35 : 0.08);
+    s.head.rotation.y = T.MathUtils.damp(s.head.rotation.y, yaw + scan, 4, dt);
+    const pitch = -clamp(
+      Math.atan2(relative.y - 49, Math.max(10, distance)),
+      -0.3,
+      0.45,
+    );
+    s.head.rotation.x = T.MathUtils.damp(s.head.rotation.x, pitch, 3, dt);
+    for (let i = 0; i < s.arms.length; i++) {
+      const arm = s.arms[i];
+      if (s.attack?.index === i) continue;
+      arm.pivot.rotation.set(
+        Math.sin(s.stride + (i ? 0 : Math.PI)) * 0.45 * s.walking +
+          Math.sin(s.time * 1.4 + i) * 0.15,
+        Math.sin(s.time * 0.9 + i) * 0.12,
+        arm.side * (0.25 + 0.1 * Math.sin(s.time * 1.7)),
+      );
+      arm.elbow.rotation.x = -0.18 - Math.sin(s.time * 1.8 + i) * 0.14;
+    }
+    s.root.updateMatrixWorld(true);
+  }
+
+  function attack() {
     const s = boss,
       player = api.player.position;
-    const relative = player.clone().sub(s.root.position);
-    if (!s.attack && s.time >= s.nextAttack && relative.length() < 65) {
-      const index = s.time % 2 < 1 ? 0 : 1,
+    if (
+      !s.attack &&
+      s.time >= s.nextAttack &&
+      player.distanceTo(s.root.position) < 70
+    ) {
+      const index = s.attackSide++ % 2,
         arm = s.arms[index];
       const shoulder = arm.pivot.getWorldPosition(v());
       const target = player
@@ -340,8 +717,14 @@ export function activate(api) {
         .sub(shoulder)
         .normalize()
         .applyAxisAngle(up, -s.root.rotation.y);
+      const windup = target.clone().applyAxisAngle(up, arm.side * 1.35);
+      windup.y += 0.65;
+      windup.normalize();
+      const follow = target.clone().applyAxisAngle(up, -arm.side * 1.1);
       arm.from.copy(arm.pivot.quaternion);
+      arm.windup.setFromUnitVectors(new T.Vector3(0, -1, 0), windup);
       arm.target.setFromUnitVectors(new T.Vector3(0, -1, 0), target);
+      arm.follow.setFromUnitVectors(new T.Vector3(0, -1, 0), follow);
       s.attack = { index, start: s.time, hit: false };
       arm.previous = null;
       roar();
@@ -350,29 +733,32 @@ export function activate(api) {
     const a = s.attack,
       arm = s.arms[a.index],
       t = s.time - a.start;
-    // Long visible wind-up, fast swipe, then recovery.
-    const windup = arm.from
-      .clone()
-      .multiply(
-        new T.Quaternion().setFromAxisAngle(
-          new T.Vector3(0, 0, 1),
-          a.index ? -0.65 : 0.65,
-        ),
-      );
-    if (t < 0.9)
-      arm.pivot.quaternion.slerpQuaternions(arm.from, windup, t / 0.9);
-    else if (t < 1.25)
+    const ease = (x) => x * x * (3 - 2 * x);
+    if (t < 0.7)
       arm.pivot.quaternion.slerpQuaternions(
-        windup,
+        arm.from,
+        arm.windup,
+        ease(t / 0.7),
+      );
+    else if (t < 1.05)
+      arm.pivot.quaternion.slerpQuaternions(
+        arm.windup,
         arm.target,
-        (t - 0.9) / 0.35,
+        ease((t - 0.7) / 0.35),
+      );
+    else if (t < 1.4)
+      arm.pivot.quaternion.slerpQuaternions(
+        arm.target,
+        arm.follow,
+        ease((t - 1.05) / 0.35),
       );
     else
       arm.pivot.quaternion.slerpQuaternions(
-        arm.target,
-        arm.rest,
-        clamp((t - 1.25) / 0.8, 0, 1),
+        arm.follow,
+        arm.from,
+        ease(clamp((t - 1.4) / 0.6, 0, 1)),
       );
+    arm.elbow.rotation.x = -0.6 * Math.max(0, 1 - t / 1.05);
     s.root.updateMatrixWorld(true);
     const palm = arm.palm.getWorldPosition(v());
     const nearest = new T.Line3(arm.previous || palm, palm).closestPointToPoint(
@@ -380,13 +766,13 @@ export function activate(api) {
       true,
       v(),
     );
-    if (t >= 0.9 && t <= 1.4 && !a.hit && nearest.distanceTo(player) < 5) {
+    if (t >= 0.7 && t <= 1.45 && !a.hit && nearest.distanceTo(player) < 5) {
       a.hit = true;
       const impulse = player.clone().sub(s.root.position);
       impulse.y = 0;
       if (impulse.lengthSq() < 0.01) impulse.set(0, 0, 1);
-      impulse.normalize().multiplyScalar(28);
-      impulse.y = 13;
+      impulse.normalize().multiplyScalar(38);
+      impulse.y = 16;
       api.player.applyImpulse(impulse);
       api.ui.showBanner(
         "Удар титана!",
@@ -396,9 +782,9 @@ export function activate(api) {
       api.audio?.burst?.({ freq: 90, gain: 0.5, dur: 0.4, type: "lowpass" });
     }
     arm.previous = palm;
-    if (t > 2.05) {
+    if (t > 2) {
       s.attack = null;
-      s.nextAttack = s.time + 1.5;
+      s.nextAttack = s.time + 0.65;
     }
   }
 
@@ -415,11 +801,14 @@ export function activate(api) {
   function unload() {
     world?.group.removeEventListener("seaz-himars-impact", himars);
     clear();
+    collisionPatch?.();
+    collisionPatch = null;
     world = null;
   }
   api.onWorldLoad((w) => {
     unload();
     world = w;
+    installCollision();
     world.group.addEventListener("seaz-himars-impact", himars);
   });
   api.onWorldUnload(unload);
@@ -448,22 +837,20 @@ export function activate(api) {
       return;
     }
     captureAnchors();
-    // Feet stay planted: turning only while resting keeps the telegraphed swipe fair.
-    if (!s.attack) {
-      const p = api.player.position.clone().sub(s.root.position);
-      const yaw = Math.atan2(p.x, p.z);
-      const delta = Math.atan2(
-        Math.sin(yaw - s.root.rotation.y),
-        Math.cos(yaw - s.root.rotation.y),
-      );
-      s.root.rotation.y += clamp(delta, -dt * 0.22, dt * 0.22);
+    // Small animation steps prevent a moving palm/leg from crossing the player
+    // between collision checks, even when the render rate drops.
+    const steps = Math.ceil(dt / (1 / 90));
+    s.time -= dt;
+    for (let i = 0; i < steps; i++) {
+      s.time += dt / steps;
+      locomotion(dt / steps);
+      attack();
+      refreshSolids();
+      pushPlayer();
+      moveAnchors();
     }
-    s.root.position.y = world.heightAt(s.root.position.x, s.root.position.z);
-    s.root.updateMatrixWorld(true);
     blades(dt);
     if (s.hp <= 0) return;
-    attack(dt);
-    moveAnchors();
     s.wound.color.setHex(s.time - s.lastHit < 0.2 ? 0xffffff : 0xe53e32);
     if (s.time >= s.roarAt) {
       roar();
