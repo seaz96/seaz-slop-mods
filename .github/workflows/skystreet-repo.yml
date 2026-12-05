@@ -7,11 +7,71 @@ on:
       - "maps/**"
       - "mods/**"
       - "repo.config.json"
+      - ".github/workflows/skystreet-repo.yml"
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: publish-skystreet-repo
+  cancel-in-progress: false
+
 jobs:
   publish:
-    uses: Webring/skystreet/.github/workflows/publish-repo.yml@main
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BRANCH: skystreet-repo
+    steps:
+      - name: Скачать репозиторий автора
+        uses: actions/checkout@v7
+        with:
+          path: source
+
+      - name: Скачать сборщик Skystreet
+        uses: actions/checkout@v7
+        with:
+          repository: Webring/skystreet
+          ref: main
+          path: skystreet
+          fetch-depth: 1
+
+      - name: Установить Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: skystreet/package.json
+
+      - name: Собрать и проверить каталог
+        run: |
+          bun skystreet/scripts/repo.ts build source -o dist-repo
+          bun skystreet/scripts/repo.ts check dist-repo
+          oversized=0
+          while IFS= read -r -d '' f; do
+            sz=$(wc -c < "$f")
+            if [ "$sz" -ge 104857600 ]; then
+              echo "Файл превышает лимит GitHub 100 МБ: ${f#dist-repo/}" >&2
+              oversized=1
+            fi
+          done < <(find dist-repo -type f -print0)
+          if [ "$oversized" -ne 0 ]; then exit 1; fi
+
+      # The upstream reusable workflow initializes SHA-1, but this repository is SHA-256.
+      - name: Опубликовать каталог в orphan-ветку
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git clone --depth=1 --single-branch --branch "$BRANCH" "$remote" prev-repo || true
+          if [ -d prev-repo ] && bun skystreet/scripts/repo.ts unchanged prev-repo dist-repo; then
+            echo "Каталог не изменился — публикация пропущена"
+            exit 0
+          fi
+          object_format=$(git -C source rev-parse --show-object-format)
+          git init --object-format="$object_format" -b "$BRANCH" dist-repo
+          cd dist-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Update $BRANCH"
+          git push --force "$remote" "HEAD:refs/heads/${BRANCH}"
